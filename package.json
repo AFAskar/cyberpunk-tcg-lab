@@ -1,0 +1,14 @@
+{
+  "name": "cyberpunk-tcg-lab",
+  "version": "1.0.0",
+  "description": "Cyberpunk TCG Collection Tracker and Automated Deck Optimizer",
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "optimize": "node sim/auto-optimize.mjs",
+    "smoke": "node -e 'import(\"./src/server.mjs\").then(() => process.exit(0))'"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

@@ -1,0 +1,44 @@
+{
+  "generatedAt": "2026-12-03T14:05:20.571Z",
+  "collectionHash": "initial-seed",
+  "summary": "Initial verified tournament champion (Jackie+V+Viktor, 40 cards): 45.41% Medium WR (4,400 games vs 11 opponents) / 28.52% Hard-main WR (512 games vs 4 tournament opponents).",
+  "champion": {
+    "name": "Champion (Jackie+V+Viktor, 40c)",
+    "trio": "Jackie+V+Viktor",
+    "size": 40,
+    "mediumWinRate": 0.4541,
+    "hardWinRate": 0.2852,
+    "legends": [
+      "jackie_welles_pour_one_out_for_me",
+      "v_corporate_exile",
+      "viktor_vektor_sit_down_and_relax"
+    ],
+    "decklistText": "# Champion (Jackie+V+Viktor, 40c)\n\n// Legends (3)\n1 Jackie Welles: Pour One Out For Me\n1 V: Corporate Exile\n1 Viktor Vektor: Sit Down and Relax\n\n// Units (18)\n2 Secondhand Bombus\n2 Dexter DeShawn: One Last Chance\n3 Delamain Cab\n2 Psycho Squad\n2 T-Bug: Amateur Philosopher\n1 Maman Brigitte: Spirit of Death\n2 MT0D12 Flathead\n2 Heywood Ripperdoc\n1 Trauma Team Operatives\n1 Placide: Voodoo Sentinel\n\n// Gears (12)\n3 Kiroshi Optics\n2 Mandibular Upgrade\n3 Tetratronic Rippler\n2 Dying Night: V's Pistol\n2 Zetatech Faceplate\n\n// Programs (10)\n2 Afterparty at Lizzie's\n3 Floor It\n2 Reboot Optics\n1 The Heist\n1 Chrome Reverie\n1 Nocturne OP55 N1"
+  },
+  "topDecks": [
+    {
+      "rank": 1,
+      "name": "JVV#5 (Jackie+V+Viktor)",
+      "trio": "Jackie+V+Viktor",
+      "size": 40,
+      "mediumWinRate": 0.4541,
+      "hardWinRate": 0.2852
+    },
+    {
+      "rank": 2,
+      "name": "JVV#4 (Jackie+V+Viktor)",
+      "trio": "Jackie+V+Viktor",
+      "size": 40,
+      "mediumWinRate": 0.4584,
+      "hardWinRate": 0.2832
+    },
+    {
+      "rank": 3,
+      "name": "JVV#1 (Jackie+V+Viktor)",
+      "trio": "Jackie+V+Viktor",
+      "size": 40,
+      "mediumWinRate": 0.4550,
+      "hardWinRate": 0.2793
+    }
+  ]
+}

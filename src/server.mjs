@@ -1,0 +1,337 @@
+import http from "node:http";
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const APP_ROOT = path.resolve(__dirname, "..");
+const BUNDLED_DATA_DIR = path.join(APP_ROOT, "data");
+const PUBLIC_DIR = path.join(APP_ROOT, "public");
+
+const PORT = Number(process.env.PORT || 3000);
+const HOST = process.env.HOST || "0.0.0.0";
+const DATA_DIR = process.env.DATA_DIR || "/data";
+
+function ensureDataDir(dir) {
+  try {
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  } catch {
+    const fallback = BUNDLED_DATA_DIR;
+    mkdirSync(fallback, { recursive: true });
+    return fallback;
+  }
+}
+
+const ACTIVE_DATA_DIR = ensureDataDir(DATA_DIR);
+const COLLECTION_FILE = path.join(ACTIVE_DATA_DIR, "collection.json");
+const RESULTS_FILE = path.join(ACTIVE_DATA_DIR, "latest-results.json");
+
+const CARDS = JSON.parse(
+  readFileSync(path.join(BUNDLED_DATA_DIR, "cards.json"), "utf8"),
+);
+const CARD_BY_ID = new Map(CARDS.map((c) => [c.id, c]));
+
+function normalizeKey(str) {
+  return String(str || "")
+    .toLowerCase()
+    .replace(/['’`]/g, "")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+const CARD_LOOKUP = new Map();
+for (const card of CARDS) {
+  CARD_LOOKUP.set(card.id, card);
+  CARD_LOOKUP.set(normalizeKey(card.id), card);
+  if (card.displayName) CARD_LOOKUP.set(normalizeKey(card.displayName), card);
+  if (card.name && !card.subname) CARD_LOOKUP.set(normalizeKey(card.name), card);
+  if (card.name && card.subname) {
+    CARD_LOOKUP.set(normalizeKey(`${card.name} ${card.subname}`), card);
+    CARD_LOOKUP.set(normalizeKey(`${card.name}: ${card.subname}`), card);
+    CARD_LOOKUP.set(normalizeKey(`${card.name} - ${card.subname}`), card);
+  }
+}
+
+function atomicWriteJson(filePath, obj) {
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmpPath, JSON.stringify(obj, null, 2) + "\n", "utf8");
+  renameSync(tmpPath, filePath);
+}
+
+function sanitizeCounts(rawCounts) {
+  const clean = {};
+  if (!rawCounts || typeof rawCounts !== "object") return clean;
+  for (const [id, val] of Object.entries(rawCounts)) {
+    if (!CARD_BY_ID.has(id)) continue;
+    const n = Math.max(0, Math.min(99, Math.floor(Number(val) || 0)));
+    if (n > 0) clean[id] = n;
+  }
+  return clean;
+}
+
+function computeCollectionHash(counts) {
+  const sorted = Object.keys(counts)
+    .sort()
+    .map((id) => `${id}:${counts[id]}`)
+    .join("\n");
+  return createHash("sha256").update(sorted).digest("hex");
+}
+
+function buildCollectionPayload(state) {
+  const counts = sanitizeCounts(state.counts);
+  const collectionLegends = {};
+  const collectionMain = {};
+  let totalLegends = 0;
+  let totalMain = 0;
+
+  for (const id of Object.keys(counts).sort()) {
+    const card = CARD_BY_ID.get(id);
+    const n = counts[id];
+    if (card.type === "Legend") {
+      collectionLegends[id] = n;
+      totalLegends += n;
+    } else {
+      collectionMain[id] = n;
+      totalMain += n;
+    }
+  }
+
+  return {
+    updatedAt: state.updatedAt || new Date().toISOString(),
+    sha256: computeCollectionHash(counts),
+    totalLegends,
+    totalMain,
+    counts,
+    collectionLegends,
+    collectionMain,
+  };
+}
+
+function loadCollection() {
+  if (!existsSync(COLLECTION_FILE)) {
+    const seedPath = path.join(BUNDLED_DATA_DIR, "initial-collection.json");
+    const seed = existsSync(seedPath)
+      ? JSON.parse(readFileSync(seedPath, "utf8"))
+      : { counts: {} };
+    const initial = {
+      updatedAt: new Date().toISOString(),
+      counts: sanitizeCounts(seed.counts),
+    };
+    atomicWriteJson(COLLECTION_FILE, initial);
+    return initial;
+  }
+  const parsed = JSON.parse(readFileSync(COLLECTION_FILE, "utf8"));
+  return {
+    updatedAt: parsed.updatedAt || new Date().toISOString(),
+    counts: sanitizeCounts(parsed.counts),
+  };
+}
+
+function saveCollection(counts) {
+  const state = {
+    updatedAt: new Date().toISOString(),
+    counts: sanitizeCounts(counts),
+  };
+  atomicWriteJson(COLLECTION_FILE, state);
+  return buildCollectionPayload(state);
+}
+
+function loadResults() {
+  if (!existsSync(RESULTS_FILE)) {
+    const seedPath = path.join(BUNDLED_DATA_DIR, "initial-results.json");
+    if (existsSync(seedPath)) {
+      const seed = JSON.parse(readFileSync(seedPath, "utf8"));
+      atomicWriteJson(RESULTS_FILE, seed);
+      return seed;
+    }
+    return null;
+  }
+  return JSON.parse(readFileSync(RESULTS_FILE, "utf8"));
+}
+
+function readJsonBody(req, maxBytes = 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    let total = 0;
+    const chunks = [];
+    req.on("data", (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reject(new Error("Payload too large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8").trim();
+      if (!raw) return resolve({});
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(new Error("Invalid JSON body"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function sendJson(res, status, data) {
+  const body = JSON.stringify(data);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+  });
+  res.end(body);
+}
+
+function resolveCardByName(rawName) {
+  const norm = normalizeKey(rawName);
+  if (!norm) return null;
+  if (CARD_LOOKUP.has(norm)) return CARD_LOOKUP.get(norm);
+  // Prefix / substring fallback for unique matches
+  const matches = CARDS.filter((c) => {
+    const d = normalizeKey(c.displayName);
+    const n = normalizeKey(c.name);
+    return d === norm || n === norm;
+  });
+  if (matches.length === 1) return matches[0];
+  return null;
+}
+
+function parseBulkLines(text) {
+  const lines = String(text || "").split(/\r?\n/);
+  const matched = [];
+  const unmatched = [];
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#") || line.startsWith("//")) continue;
+    // Match formats: "3 Delamain Cab", "3x Delamain Cab", "Delamain Cab x3", "Delamain Cab"
+    let qty = 1;
+    let namePart = line;
+    const prefixMatch = line.match(/^(\d+)\s*[xX]?\s+(.+)$/);
+    const suffixMatch = line.match(/^(.+?)\s+[xX](\d+)$/);
+    if (prefixMatch) {
+      qty = Number(prefixMatch[1]);
+      namePart = prefixMatch[2].trim();
+    } else if (suffixMatch) {
+      qty = Number(suffixMatch[2]);
+      namePart = suffixMatch[1].trim();
+    }
+    // Strip trailing set/number annotations like "(WTNC 106)" or "[106]"
+    namePart = namePart.replace(/\s*[\(\[][^)\]]+[\)\]]\s*$/, "").trim();
+
+    const card = resolveCardByName(namePart);
+    if (card && Number.isFinite(qty) && qty > 0) {
+      matched.push({ id: card.id, displayName: card.displayName, qty });
+    } else {
+      unmatched.push(line);
+    }
+  }
+  return { matched, unmatched };
+}
+
+// Initialize data files on startup
+loadCollection();
+loadResults();
+
+const INDEX_HTML = readFileSync(path.join(PUBLIC_DIR, "index.html"), "utf8");
+
+export const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    const pathname = url.pathname;
+
+    if (req.method === "GET" && (pathname === "/healthz" || pathname === "/livez")) {
+      return sendJson(res, 200, { ok: true, cards: CARDS.length, dataDir: ACTIVE_DATA_DIR });
+    }
+
+    if (req.method === "GET" && (pathname === "/" || pathname === "/index.html")) {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      return res.end(INDEX_HTML);
+    }
+
+    if (req.method === "GET" && pathname === "/api/cards") {
+      return sendJson(res, 200, { count: CARDS.length, cards: CARDS });
+    }
+
+    if (req.method === "GET" && pathname === "/api/collection") {
+      const state = loadCollection();
+      return sendJson(res, 200, buildCollectionPayload(state));
+    }
+
+    if (req.method === "POST" && pathname === "/api/card") {
+      const body = await readJsonBody(req);
+      const id = String(body.id || "");
+      if (!CARD_BY_ID.has(id)) {
+        return sendJson(res, 400, { error: `Unknown card id: ${id}` });
+      }
+      const state = loadCollection();
+      const current = state.counts[id] || 0;
+      let next = current;
+      if (body.count !== undefined) {
+        next = Math.max(0, Math.min(99, Math.floor(Number(body.count) || 0)));
+      } else if (body.delta !== undefined) {
+        next = Math.max(0, Math.min(99, current + Math.trunc(Number(body.delta) || 0)));
+      } else {
+        return sendJson(res, 400, { error: "Provide 'count' or 'delta'" });
+      }
+      if (next > 0) state.counts[id] = next;
+      else delete state.counts[id];
+      const payload = saveCollection(state.counts);
+      return sendJson(res, 200, { id, count: next, collection: payload });
+    }
+
+    if (req.method === "POST" && pathname === "/api/bulk-add") {
+      const body = await readJsonBody(req);
+      const { matched, unmatched } = parseBulkLines(body.text || "");
+      const state = loadCollection();
+      for (const item of matched) {
+        state.counts[item.id] = Math.min(99, (state.counts[item.id] || 0) + item.qty);
+      }
+      const payload = saveCollection(state.counts);
+      return sendJson(res, 200, {
+        addedCount: matched.reduce((acc, m) => acc + m.qty, 0),
+        matched,
+        unmatched,
+        collection: payload,
+      });
+    }
+
+    if (req.method === "GET" && pathname === "/api/results") {
+      const results = loadResults();
+      return sendJson(res, 200, results || { empty: true });
+    }
+
+    if (req.method === "POST" && pathname === "/api/results") {
+      const body = await readJsonBody(req, 4 * 1024 * 1024);
+      if (!body || typeof body !== "object") {
+        return sendJson(res, 400, { error: "Invalid results payload" });
+      }
+      const stored = {
+        ...body,
+        receivedAt: new Date().toISOString(),
+      };
+      atomicWriteJson(RESULTS_FILE, stored);
+      return sendJson(res, 200, { ok: true, receivedAt: stored.receivedAt });
+    }
+
+    return sendJson(res, 404, { error: "Not found" });
+  } catch (err) {
+    return sendJson(res, 500, { error: err?.message || "Internal server error" });
+  }
+});
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  server.listen(PORT, HOST, () => {
+    console.log(`[cyberpunk-tcg-lab] listening on http://${HOST}:${PORT} (dataDir=${ACTIVE_DATA_DIR}, cards=${CARDS.length})`);
+  });
+}

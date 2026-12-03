@@ -1,0 +1,580 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Cyberpunk TCG Lab — Collection &amp; Optimizer</title>
+  <style>
+    :root {
+      --bg: #090b10;
+      --surface: #121622;
+      --surface-2: #192030;
+      --border: #263147;
+      --text: #e8eefc;
+      --muted: #8b9bb8;
+      --yellow: #fcee09;
+      --cyan: #00f0ff;
+      --magenta: #ff2a6d;
+      --green: #05ffa1;
+      --red: #ff3864;
+      --blue: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: radial-gradient(circle at top right, #161d31 0%, var(--bg) 55%);
+      color: var(--text);
+      min-height: 100vh;
+      padding-bottom: 48px;
+    }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(9, 11, 16, 0.92);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 16px;
+    }
+    .header-inner, main {
+      max-width: 1120px;
+      margin: 0 auto;
+    }
+    .top-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 1.15rem;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--yellow);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .stats {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 0.82rem;
+    }
+    .pill {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 4px 10px;
+      color: var(--text);
+      font-variant-numeric: tabular-nums;
+    }
+    .pill strong { color: var(--cyan); }
+    .actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    button {
+      font: inherit;
+      cursor: pointer;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      padding: 7px 12px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      transition: border-color 0.15s, background 0.15s, transform 0.05s;
+    }
+    button:hover { border-color: var(--cyan); }
+    button:active { transform: scale(0.97); }
+    button.primary {
+      background: var(--yellow);
+      color: #090b10;
+      border-color: var(--yellow);
+    }
+    button.primary:hover { background: #fff34d; }
+    main { padding: 14px 16px; }
+    .results-panel {
+      background: linear-gradient(135deg, rgba(0, 240, 255, 0.07), rgba(255, 42, 109, 0.06));
+      border: 1px solid rgba(0, 240, 255, 0.3);
+      border-radius: 12px;
+      padding: 12px 14px;
+      margin-bottom: 14px;
+    }
+    .results-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .results-title {
+      font-size: 0.92rem;
+      font-weight: 700;
+      color: var(--cyan);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    .results-summary {
+      font-size: 0.85rem;
+      color: var(--text);
+      margin: 6px 0 0;
+    }
+    .results-body {
+      margin-top: 10px;
+      display: none;
+    }
+    .results-body.open { display: block; }
+    pre.decklist {
+      background: #07090d;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      overflow-x: auto;
+      font-size: 0.8rem;
+      line-height: 1.45;
+      color: #d8e6ff;
+      margin: 8px 0 0;
+    }
+    .controls {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    input[type="search"] {
+      width: 100%;
+      padding: 11px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 0.95rem;
+      outline: none;
+    }
+    input[type="search"]:focus { border-color: var(--cyan); }
+    .filter-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    .chip {
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .chip.active {
+      background: rgba(0, 240, 255, 0.14);
+      border-color: var(--cyan);
+      color: var(--text);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+      gap: 10px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--border);
+      border-radius: 10px;
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .card.owned { background: #141c2c; border-color: #314366; }
+    .card.color-Blue { border-left-color: var(--blue); }
+    .card.color-Yellow { border-left-color: var(--yellow); }
+    .card.color-Green { border-left-color: var(--green); }
+    .card.color-Red { border-left-color: var(--red); }
+    .card-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 8px;
+    }
+    .card-name {
+      font-weight: 700;
+      font-size: 0.95rem;
+      line-height: 1.25;
+    }
+    .card-meta {
+      font-size: 0.75rem;
+      color: var(--muted);
+      margin-top: 3px;
+    }
+    .card-text {
+      font-size: 0.78rem;
+      color: #b7c4dc;
+      line-height: 1.35;
+      white-space: pre-line;
+    }
+    .stepper {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .stepper button {
+      width: 36px;
+      height: 36px;
+      padding: 0;
+      font-size: 1.15rem;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 8px;
+    }
+    .stepper .count {
+      min-width: 26px;
+      text-align: center;
+      font-weight: 800;
+      font-size: 1rem;
+      font-variant-numeric: tabular-nums;
+      color: var(--muted);
+    }
+    .card.owned .stepper .count { color: var(--yellow); }
+    dialog {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--cyan);
+      border-radius: 12px;
+      width: min(560px, 94vw);
+      padding: 16px;
+    }
+    dialog::backdrop { background: rgba(0, 0, 0, 0.72); }
+    textarea {
+      width: 100%;
+      min-height: 180px;
+      background: #090b10;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.85rem;
+      margin: 10px 0;
+    }
+    .toast {
+      position: fixed;
+      bottom: 16px;
+      right: 16px;
+      background: var(--surface-2);
+      border: 1px solid var(--cyan);
+      color: var(--text);
+      padding: 9px 14px;
+      border-radius: 10px;
+      font-size: 0.84rem;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s;
+      z-index: 40;
+    }
+    .toast.show { opacity: 1; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="header-inner">
+      <div class="top-row">
+        <h1>⚡ Cyberpunk TCG Lab</h1>
+        <div class="stats">
+          <span class="pill">Legends: <strong id="stat-legends">0</strong></span>
+          <span class="pill">Main: <strong id="stat-main">0</strong></span>
+          <span class="pill">Showing: <strong id="stat-showing">0</strong></span>
+        </div>
+        <div class="actions">
+          <button class="primary" id="btn-bulk">+ Bulk Pulls</button>
+          <button id="btn-export-txt">Export TXT</button>
+          <button id="btn-export-json">Export JSON</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="results-panel" id="results-panel" style="display:none">
+      <div class="results-header">
+        <div class="results-title" id="results-title">🏆 Latest Recommended Deck</div>
+        <div class="actions">
+          <button id="btn-copy-deck">Copy Decklist</button>
+          <button id="btn-toggle-results">Show Decklist</button>
+        </div>
+      </div>
+      <p class="results-summary" id="results-summary"></p>
+      <div class="results-body" id="results-body">
+        <pre class="decklist" id="results-decklist"></pre>
+      </div>
+    </section>
+
+    <section class="controls">
+      <input type="search" id="search" placeholder="Search 150 cards by name, tag, or text..." autocomplete="off" />
+      <div class="filter-row" id="color-filters"></div>
+      <div class="filter-row" id="type-filters"></div>
+      <div class="filter-row" id="owned-filters"></div>
+    </section>
+
+    <section class="grid" id="card-grid"></section>
+  </main>
+
+  <dialog id="bulk-dialog">
+    <h2 style="margin:0 0 6px; font-size:1rem; color:var(--yellow);">Bulk Add Booster Pulls / Choom.gg</h2>
+    <p style="margin:0; font-size:0.82rem; color:var(--muted);">
+      Paste one card per line (e.g. <code>3 Delamain Cab</code> or <code>1 River Ward: Detective on the Hunt</code>). Quantities are added to your current collection.
+    </p>
+    <textarea id="bulk-text" placeholder="3 Delamain Cab&#10;2 Floor It&#10;1 Kiroshi Optics"></textarea>
+    <div id="bulk-feedback" style="font-size:0.8rem; color:var(--cyan); margin-bottom:10px;"></div>
+    <div style="display:flex; justify-content:flex-end; gap:8px;">
+      <button id="btn-bulk-cancel">Close</button>
+      <button class="primary" id="btn-bulk-submit">Add Cards</button>
+    </div>
+  </dialog>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const state = {
+      cards: [],
+      counts: {},
+      collection: null,
+      results: null,
+      search: "",
+      color: "All",
+      type: "All",
+      owned: "All",
+    };
+
+    const COLORS = ["All", "Blue", "Yellow", "Green", "Red"];
+    const TYPES = ["All", "Legend", "Unit", "Gear", "Program"];
+    const OWNED = ["All", "Owned", "Missing"];
+
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(showToast._t);
+      showToast._t = setTimeout(() => el.classList.remove("show"), 2200);
+    }
+
+    function renderFilterRow(containerId, items, key) {
+      const el = document.getElementById(containerId);
+      el.innerHTML = "";
+      for (const item of items) {
+        const btn = document.createElement("button");
+        btn.className = "chip" + (state[key] === item ? " active" : "");
+        btn.textContent = item;
+        btn.onclick = () => {
+          state[key] = item;
+          renderFilterRow(containerId, items, key);
+          renderCards();
+        };
+        el.appendChild(btn);
+      }
+    }
+
+    function updateStats(shownCount) {
+      document.getElementById("stat-legends").textContent = state.collection?.totalLegends ?? 0;
+      document.getElementById("stat-main").textContent = state.collection?.totalMain ?? 0;
+      document.getElementById("stat-showing").textContent = shownCount;
+    }
+
+    async function adjustCard(id, delta) {
+      const prev = state.counts[id] || 0;
+      const next = Math.max(0, Math.min(99, prev + delta));
+      if (next === prev) return;
+      state.counts[id] = next;
+      renderCards();
+      try {
+        const res = await fetch("/api/card", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id, delta }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Update failed");
+        state.collection = data.collection;
+        state.counts = { ...data.collection.counts };
+        renderCards();
+      } catch (err) {
+        state.counts[id] = prev;
+        renderCards();
+        showToast("Error: " + err.message);
+      }
+    }
+
+    function renderCards() {
+      const q = state.search.trim().toLowerCase();
+      const filtered = state.cards.filter((c) => {
+        const qty = state.counts[c.id] || 0;
+        if (state.color !== "All" && c.color !== state.color) return false;
+        if (state.type !== "All" && c.type !== state.type) return false;
+        if (state.owned === "Owned" && qty === 0) return false;
+        if (state.owned === "Missing" && qty > 0) return false;
+        if (q) {
+          const hay = `${c.displayName} ${c.type} ${c.color} ${(c.tags || []).join(" ")} ${c.text || ""}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      updateStats(filtered.length);
+      const grid = document.getElementById("card-grid");
+      grid.innerHTML = "";
+
+      for (const c of filtered) {
+        const qty = state.counts[c.id] || 0;
+        const card = document.createElement("article");
+        card.className = `card color-${c.color}${qty > 0 ? " owned" : ""}`;
+
+        const costStr = c.cost != null ? `Cost ${c.cost}` : "";
+        const powStr = c.power != null ? `Pow ${c.power}` : "";
+        const meta = [c.color, c.type, costStr, powStr, c.rarity].filter(Boolean).join(" · ");
+
+        card.innerHTML = `
+          <div class="card-top">
+            <div>
+              <div class="card-name"></div>
+              <div class="card-meta"></div>
+            </div>
+            <div class="stepper">
+              <button class="dec" aria-label="Decrease">−</button>
+              <span class="count">${qty}</span>
+              <button class="inc" aria-label="Increase">+</button>
+            </div>
+          </div>
+          <div class="card-text"></div>
+        `;
+        card.querySelector(".card-name").textContent = c.displayName;
+        card.querySelector(".card-meta").textContent = meta;
+        card.querySelector(".card-text").textContent = c.text || "";
+        card.querySelector(".dec").onclick = () => adjustCard(c.id, -1);
+        card.querySelector(".inc").onclick = () => adjustCard(c.id, 1);
+        grid.appendChild(card);
+      }
+    }
+
+    function renderResults() {
+      const panel = document.getElementById("results-panel");
+      if (!state.results || state.results.empty || !state.results.champion) {
+        panel.style.display = "none";
+        return;
+      }
+      panel.style.display = "block";
+      const r = state.results;
+      document.getElementById("results-title").textContent =
+        `🏆 ${r.champion.name || "Latest Recommended Deck"}`;
+      document.getElementById("results-summary").textContent =
+        r.summary || `Updated ${r.generatedAt || ""}`;
+      document.getElementById("results-decklist").textContent =
+        r.champion.decklistText || "";
+    }
+
+    function downloadFile(filename, content, mime) {
+      const blob = new Blob([content], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    document.getElementById("search").addEventListener("input", (e) => {
+      state.search = e.target.value;
+      renderCards();
+    });
+
+    document.getElementById("btn-toggle-results").onclick = () => {
+      const body = document.getElementById("results-body");
+      const open = body.classList.toggle("open");
+      document.getElementById("btn-toggle-results").textContent = open ? "Hide Decklist" : "Show Decklist";
+    };
+
+    document.getElementById("btn-copy-deck").onclick = async () => {
+      const txt = state.results?.champion?.decklistText || "";
+      if (!txt) return;
+      await navigator.clipboard.writeText(txt);
+      showToast("Champion decklist copied!");
+    };
+
+    document.getElementById("btn-export-json").onclick = () => {
+      downloadFile("cyberpunk-tcg-collection.json", JSON.stringify(state.collection, null, 2), "application/json");
+    };
+
+    document.getElementById("btn-export-txt").onclick = () => {
+      const byId = new Map(state.cards.map((c) => [c.id, c]));
+      const legends = [];
+      const main = [];
+      for (const [id, qty] of Object.entries(state.counts).sort()) {
+        if (qty <= 0) continue;
+        const c = byId.get(id);
+        if (!c) continue;
+        (c.type === "Legend" ? legends : main).push(`${qty} ${c.displayName}`);
+      }
+      const txt = `// Legends (${state.collection?.totalLegends ?? 0})\n${legends.join("\n")}\n\n// Main (${state.collection?.totalMain ?? 0})\n${main.join("\n")}\n`;
+      downloadFile("cyberpunk-tcg-collection.txt", txt, "text/plain");
+    };
+
+    const bulkDialog = document.getElementById("bulk-dialog");
+    document.getElementById("btn-bulk").onclick = () => {
+      document.getElementById("bulk-feedback").textContent = "";
+      bulkDialog.showModal();
+    };
+    document.getElementById("btn-bulk-cancel").onclick = () => bulkDialog.close();
+    document.getElementById("btn-bulk-submit").onclick = async () => {
+      const text = document.getElementById("bulk-text").value;
+      const res = await fetch("/api/bulk-add", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        document.getElementById("bulk-feedback").textContent = "Error: " + (data.error || "Failed");
+        return;
+      }
+      state.collection = data.collection;
+      state.counts = { ...data.collection.counts };
+      renderCards();
+      const msg = `Added ${data.addedCount} cards (${data.matched.length} lines matched, ${data.unmatched.length} unmatched).`;
+      document.getElementById("bulk-feedback").textContent =
+        data.unmatched.length ? `${msg} Unmatched: ${data.unmatched.join(", ")}` : msg;
+      if (data.unmatched.length === 0) {
+        document.getElementById("bulk-text").value = "";
+        showToast(msg);
+      }
+    };
+
+    async function init() {
+      renderFilterRow("color-filters", COLORS, "color");
+      renderFilterRow("type-filters", TYPES, "type");
+      renderFilterRow("owned-filters", OWNED, "owned");
+
+      const [cardsRes, colRes, resRes] = await Promise.all([
+        fetch("/api/cards").then((r) => r.json()),
+        fetch("/api/collection").then((r) => r.json()),
+        fetch("/api/results").then((r) => r.json()),
+      ]);
+      state.cards = cardsRes.cards || [];
+      state.collection = colRes;
+      state.counts = { ...(colRes.counts || {}) };
+      state.results = resRes;
+      renderResults();
+      renderCards();
+    }
+
+    init();
+  </script>
+</body>
+</html>
