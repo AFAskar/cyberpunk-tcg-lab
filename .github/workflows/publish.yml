@@ -39,6 +39,7 @@ jobs:
           curl -fsS http://127.0.0.1:3123/api/cards | grep -q '"count":150'
           curl -fsS http://127.0.0.1:3123/api/collection | grep -q '"sha256"'
           curl -fsS http://127.0.0.1:3123/api/results | grep -q '"champion"'
+          curl -fsS http://127.0.0.1:3123/api/art | grep -q '"urls"'
 
   build-and-push:
     name: Build and push GHCR image (amd64 + arm64)

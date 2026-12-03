@@ -243,6 +243,100 @@ function parseBulkLines(text) {
 loadCollection();
 loadResults();
 
+// Live card art loader (netdeck.gg signed URLs expire after ~5m)
+const ART_API_BASE = "https://api.netdeck.gg/api/cards/cyberpunk";
+const ART_PAGE_LIMIT = 60;
+const ART_STALE_MS = 4 * 60 * 1000;
+const ART_FORCE_COOLDOWN_MS = 30 * 1000;
+
+let artCache = { fetchedAt: 0, count: 0, urls: {} };
+let artInFlight = null;
+
+async function fetchArtPage(offset) {
+  const res = await fetch(`${ART_API_BASE}?offset=${offset}&limit=${ART_PAGE_LIMIT}`, {
+    headers: { Accept: "application/json", "User-Agent": "cyberpunk-tcg-lab/1.0" },
+    signal: AbortSignal.timeout(12000),
+  });
+  if (!res.ok) throw new Error(`netdeck.gg HTTP ${res.status}`);
+  return res.json();
+}
+
+async function refreshArtCache() {
+  const initialOffsets = [0, 60, 120];
+  const pages = await Promise.all(initialOffsets.map((o) => fetchArtPage(o)));
+  const total = Math.max(
+    ...pages.map((p) => Number(p?.total || 0)),
+    0,
+  );
+  if (total > 180) {
+    const extraOffsets = [];
+    for (let o = 180; o < total; o += ART_PAGE_LIMIT) extraOffsets.push(o);
+    const extraPages = await Promise.all(extraOffsets.map((o) => fetchArtPage(o)));
+    pages.push(...extraPages);
+  }
+
+  const byExternalId = new Map();
+  for (const page of pages) {
+    const items = Array.isArray(page?.items) ? page.items : [];
+    for (const item of items) {
+      if (item?.external_id && item?.image_url) {
+        byExternalId.set(item.external_id, item.image_url);
+      }
+    }
+  }
+
+  const urls = {};
+  for (const card of CARDS) {
+    if (card.eid && byExternalId.has(card.eid)) {
+      urls[card.id] = byExternalId.get(card.eid);
+    }
+  }
+
+  artCache = {
+    fetchedAt: Date.now(),
+    count: Object.keys(urls).length,
+    urls,
+  };
+  return artCache;
+}
+
+async function getCardArt(force = false) {
+  const now = Date.now();
+  const age = now - artCache.fetchedAt;
+  const isFresh = artCache.fetchedAt > 0 && age < ART_STALE_MS;
+  const canForce = force && (artCache.fetchedAt === 0 || age >= ART_FORCE_COOLDOWN_MS);
+
+  if (isFresh && !canForce) {
+    return {
+      fetchedAt: new Date(artCache.fetchedAt).toISOString(),
+      count: artCache.count,
+      urls: artCache.urls,
+    };
+  }
+
+  if (!artInFlight) {
+    artInFlight = refreshArtCache().finally(() => {
+      artInFlight = null;
+    });
+  }
+
+  try {
+    const data = await artInFlight;
+    return {
+      fetchedAt: new Date(data.fetchedAt).toISOString(),
+      count: data.count,
+      urls: data.urls,
+    };
+  } catch (err) {
+    return {
+      fetchedAt: artCache.fetchedAt ? new Date(artCache.fetchedAt).toISOString() : null,
+      count: artCache.count,
+      urls: artCache.urls,
+      error: err?.message || "Failed to fetch card art",
+    };
+  }
+}
+
 const INDEX_HTML = readFileSync(path.join(PUBLIC_DIR, "index.html"), "utf8");
 
 export const server = http.createServer(async (req, res) => {
@@ -261,6 +355,12 @@ export const server = http.createServer(async (req, res) => {
 
     if (req.method === "GET" && pathname === "/api/cards") {
       return sendJson(res, 200, { count: CARDS.length, cards: CARDS });
+    }
+
+    if (req.method === "GET" && pathname === "/api/art") {
+      const force = url.searchParams.get("force") === "1";
+      const payload = await getCardArt(force);
+      return sendJson(res, 200, payload);
     }
 
     if (req.method === "GET" && pathname === "/api/collection") {

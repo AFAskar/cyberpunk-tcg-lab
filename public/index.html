@@ -3,15 +3,15 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>Cyberpunk TCG Lab — Collection &amp; Optimizer</title>
+  <title>Cyberpunk TCG Lab — Visual Binder &amp; Optimizer</title>
   <style>
     :root {
-      --bg: #090b10;
-      --surface: #121622;
-      --surface-2: #192030;
-      --border: #263147;
-      --text: #e8eefc;
-      --muted: #8b9bb8;
+      --bg: #080a0f;
+      --surface: #111622;
+      --surface-2: #182032;
+      --border: #253149;
+      --text: #edf2ff;
+      --muted: #8a9bb8;
       --yellow: #fcee09;
       --cyan: #00f0ff;
       --magenta: #ff2a6d;
@@ -23,22 +23,22 @@
     body {
       margin: 0;
       font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-      background: radial-gradient(circle at top right, #161d31 0%, var(--bg) 55%);
+      background: radial-gradient(circle at top right, #151d33 0%, var(--bg) 55%);
       color: var(--text);
       min-height: 100vh;
-      padding-bottom: 48px;
+      padding-bottom: 56px;
     }
     header {
       position: sticky;
       top: 0;
-      z-index: 20;
-      background: rgba(9, 11, 16, 0.92);
-      backdrop-filter: blur(10px);
+      z-index: 30;
+      background: rgba(8, 10, 15, 0.92);
+      backdrop-filter: blur(12px);
       border-bottom: 1px solid var(--border);
-      padding: 12px 16px;
+      padding: 10px 16px;
     }
     .header-inner, main {
-      max-width: 1120px;
+      max-width: 1280px;
       margin: 0 auto;
     }
     .top-row {
@@ -50,7 +50,7 @@
     }
     h1 {
       margin: 0;
-      font-size: 1.15rem;
+      font-size: 1.1rem;
       letter-spacing: 0.06em;
       text-transform: uppercase;
       color: var(--yellow);
@@ -58,11 +58,34 @@
       align-items: center;
       gap: 8px;
     }
+    .tabs {
+      display: inline-flex;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 3px;
+      gap: 4px;
+    }
+    .tab-btn {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      padding: 6px 12px;
+      border-radius: 7px;
+      font-size: 0.84rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: var(--surface-2);
+      color: var(--cyan);
+      box-shadow: inset 0 0 0 1px rgba(0, 240, 255, 0.35);
+    }
     .stats {
       display: flex;
-      gap: 8px;
+      gap: 6px;
       flex-wrap: wrap;
-      font-size: 0.82rem;
+      font-size: 0.8rem;
     }
     .pill {
       background: var(--surface-2);
@@ -75,7 +98,7 @@
     .pill strong { color: var(--cyan); }
     .actions {
       display: flex;
-      gap: 8px;
+      gap: 6px;
       flex-wrap: wrap;
     }
     button {
@@ -85,76 +108,38 @@
       border: 1px solid var(--border);
       background: var(--surface-2);
       color: var(--text);
-      padding: 7px 12px;
-      font-size: 0.85rem;
+      padding: 7px 11px;
+      font-size: 0.82rem;
       font-weight: 600;
-      transition: border-color 0.15s, background 0.15s, transform 0.05s;
+      transition: border-color 0.15s, background 0.15s, transform 0.06s;
     }
     button:hover { border-color: var(--cyan); }
-    button:active { transform: scale(0.97); }
+    button:active { transform: scale(0.96); }
     button.primary {
       background: var(--yellow);
-      color: #090b10;
+      color: #080a0f;
       border-color: var(--yellow);
     }
     button.primary:hover { background: #fff34d; }
+
     main { padding: 14px 16px; }
-    .results-panel {
-      background: linear-gradient(135deg, rgba(0, 240, 255, 0.07), rgba(255, 42, 109, 0.06));
-      border: 1px solid rgba(0, 240, 255, 0.3);
-      border-radius: 12px;
-      padding: 12px 14px;
-      margin-bottom: 14px;
-    }
-    .results-header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 10px;
-      flex-wrap: wrap;
-    }
-    .results-title {
-      font-size: 0.92rem;
-      font-weight: 700;
-      color: var(--cyan);
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-    }
-    .results-summary {
-      font-size: 0.85rem;
-      color: var(--text);
-      margin: 6px 0 0;
-    }
-    .results-body {
-      margin-top: 10px;
-      display: none;
-    }
-    .results-body.open { display: block; }
-    pre.decklist {
-      background: #07090d;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 10px 12px;
-      overflow-x: auto;
-      font-size: 0.8rem;
-      line-height: 1.45;
-      color: #d8e6ff;
-      margin: 8px 0 0;
-    }
+    .view { display: none; }
+    .view.active { display: block; }
+
     .controls {
       display: grid;
       grid-template-columns: 1fr;
-      gap: 10px;
+      gap: 9px;
       margin-bottom: 14px;
     }
     input[type="search"] {
       width: 100%;
-      padding: 11px 14px;
+      padding: 10px 14px;
       border-radius: 10px;
       border: 1px solid var(--border);
       background: var(--surface);
       color: var(--text);
-      font-size: 0.95rem;
+      font-size: 0.94rem;
       outline: none;
     }
     input[type="search"]:focus { border-color: var(--cyan); }
@@ -165,7 +150,7 @@
       align-items: center;
     }
     .chip {
-      padding: 5px 10px;
+      padding: 5px 11px;
       border-radius: 999px;
       font-size: 0.78rem;
       background: var(--surface);
@@ -177,83 +162,344 @@
       border-color: var(--cyan);
       color: var(--text);
     }
-    .grid {
+
+    /* Visual Binder Grid */
+    .binder-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
-      gap: 10px;
+      grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+      gap: 12px;
     }
-    .card {
+    @media (max-width: 520px) {
+      .binder-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 9px;
+      }
+    }
+
+    .binder-card {
+      position: relative;
       background: var(--surface);
-      border: 1px solid var(--border);
-      border-left: 4px solid var(--border);
-      border-radius: 10px;
-      padding: 11px 12px;
+      border: 1.5px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      transition: transform 0.16s ease, box-shadow 0.18s ease, border-color 0.18s ease, opacity 0.18s ease, filter 0.18s ease;
+    }
+    .binder-card.unowned .art-wrap {
+      opacity: 0.45;
+      filter: saturate(0.42);
+      transition: opacity 0.18s ease, filter 0.18s ease;
+    }
+    .binder-card.unowned:hover .art-wrap,
+    .binder-card.unowned:focus-within .art-wrap {
+      opacity: 1;
+      filter: saturate(1);
+    }
+    .binder-card:hover {
+      transform: translateY(-2px);
+    }
+    .binder-card.owned.color-Blue {
+      border-color: var(--blue);
+      box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35), 0 6px 20px rgba(56, 189, 248, 0.18);
+    }
+    .binder-card.owned.color-Yellow {
+      border-color: var(--yellow);
+      box-shadow: 0 0 0 1px rgba(252, 238, 9, 0.35), 0 6px 20px rgba(252, 238, 9, 0.16);
+    }
+    .binder-card.owned.color-Green {
+      border-color: var(--green);
+      box-shadow: 0 0 0 1px rgba(5, 255, 161, 0.35), 0 6px 20px rgba(5, 255, 161, 0.16);
+    }
+    .binder-card.owned.color-Red {
+      border-color: var(--red);
+      box-shadow: 0 0 0 1px rgba(255, 56, 100, 0.35), 0 6px 20px rgba(255, 56, 100, 0.18);
+    }
+
+    .art-wrap {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 63 / 88;
+      background: linear-gradient(155deg, #161f33 0%, #0b0f19 100%);
+      overflow: hidden;
+      cursor: pointer;
+    }
+    .art-wrap img {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+      transition: opacity 0.2s ease;
+    }
+    .art-fallback {
+      position: absolute;
+      inset: 0;
+      padding: 12px 10px;
       display: flex;
       flex-direction: column;
       justify-content: space-between;
-      gap: 8px;
+      background: radial-gradient(circle at top left, rgba(0, 240, 255, 0.12), transparent 65%), #0e1422;
+      pointer-events: none;
     }
-    .card.owned { background: #141c2c; border-color: #314366; }
-    .card.color-Blue { border-left-color: var(--blue); }
-    .card.color-Yellow { border-left-color: var(--yellow); }
-    .card.color-Green { border-left-color: var(--green); }
-    .card.color-Red { border-left-color: var(--red); }
-    .card-top {
+    .art-fallback .fb-top {
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
       display: flex;
       justify-content: space-between;
-      align-items: flex-start;
-      gap: 8px;
     }
-    .card-name {
+    .art-fallback .fb-name {
+      font-size: 0.86rem;
       font-weight: 700;
-      font-size: 0.95rem;
       line-height: 1.25;
+      color: var(--text);
     }
-    .card-meta {
-      font-size: 0.75rem;
+    .art-fallback .fb-num {
+      font-size: 0.7rem;
       color: var(--muted);
-      margin-top: 3px;
     }
-    .card-text {
-      font-size: 0.78rem;
-      color: #b7c4dc;
-      line-height: 1.35;
-      white-space: pre-line;
+    .qty-badge {
+      position: absolute;
+      top: 7px;
+      right: 7px;
+      z-index: 3;
+      background: rgba(8, 10, 15, 0.88);
+      border: 1.5px solid var(--yellow);
+      color: var(--yellow);
+      font-weight: 800;
+      font-size: 0.82rem;
+      line-height: 1;
+      padding: 4px 8px;
+      border-radius: 999px;
+      font-variant-numeric: tabular-nums;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.65);
     }
-    .stepper {
+
+    .card-bar {
       display: flex;
       align-items: center;
-      gap: 6px;
-      flex-shrink: 0;
+      justify-content: space-between;
+      gap: 4px;
+      padding: 6px 7px;
+      background: #0d121d;
+      border-top: 1px solid rgba(37, 49, 73, 0.8);
     }
-    .stepper button {
-      width: 36px;
-      height: 36px;
+    .card-bar button {
+      width: 34px;
+      height: 32px;
       padding: 0;
-      font-size: 1.15rem;
+      font-size: 1.1rem;
+      font-weight: 800;
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      border-radius: 8px;
+      border-radius: 7px;
+      background: var(--surface-2);
     }
-    .stepper .count {
-      min-width: 26px;
+    .card-bar .bar-count {
+      flex: 1;
       text-align: center;
       font-weight: 800;
-      font-size: 1rem;
+      font-size: 0.92rem;
       font-variant-numeric: tabular-nums;
       color: var(--muted);
     }
-    .card.owned .stepper .count { color: var(--yellow); }
+    .binder-card.owned .card-bar .bar-count { color: var(--yellow); }
+
+    /* Champion Deck View */
+    .champ-header {
+      background: linear-gradient(135deg, rgba(0, 240, 255, 0.08), rgba(255, 42, 109, 0.07));
+      border: 1px solid rgba(0, 240, 255, 0.32);
+      border-radius: 12px;
+      padding: 14px 16px;
+      margin-bottom: 16px;
+    }
+    .champ-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .champ-title {
+      font-size: 1rem;
+      font-weight: 800;
+      color: var(--cyan);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    .champ-summary {
+      font-size: 0.86rem;
+      color: var(--text);
+      margin: 8px 0 0;
+      line-height: 1.45;
+    }
+    .champ-section-title {
+      font-size: 0.82rem;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--yellow);
+      margin: 18px 0 10px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .champ-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
+      gap: 10px;
+    }
+    @media (max-width: 520px) {
+      .champ-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+    .champ-card-caption {
+      padding: 5px 7px;
+      font-size: 0.74rem;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      background: #0d121d;
+      border-top: 1px solid var(--border);
+    }
+    pre.decklist {
+      background: #07090d;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+      overflow-x: auto;
+      font-size: 0.8rem;
+      line-height: 1.48;
+      color: #d8e6ff;
+      margin: 12px 0 0;
+      display: none;
+    }
+    pre.decklist.open { display: block; }
+
+    /* Lightbox Modal */
     dialog {
       background: var(--surface);
       color: var(--text);
       border: 1px solid var(--cyan);
-      border-radius: 12px;
+      border-radius: 14px;
+      padding: 0;
+      max-width: 94vw;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.82);
+    }
+    dialog::backdrop {
+      background: rgba(4, 6, 10, 0.8);
+      backdrop-filter: blur(4px);
+    }
+    #bulk-dialog {
       width: min(560px, 94vw);
       padding: 16px;
     }
-    dialog::backdrop { background: rgba(0, 0, 0, 0.72); }
+    #inspect-dialog {
+      width: min(760px, 94vw);
+      overflow: hidden;
+    }
+    .inspect-body {
+      display: grid;
+      grid-template-columns: minmax(220px, 310px) 1fr;
+      gap: 18px;
+      padding: 18px;
+      align-items: start;
+    }
+    @media (max-width: 680px) {
+      .inspect-body {
+        grid-template-columns: 1fr;
+        max-height: 88vh;
+        overflow-y: auto;
+      }
+    }
+    .inspect-art {
+      width: 100%;
+      aspect-ratio: 63 / 88;
+      border-radius: 12px;
+      overflow: hidden;
+      background: #0b0f19;
+      border: 1px solid var(--border);
+      position: relative;
+    }
+    .inspect-art img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .inspect-info {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .inspect-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 10px;
+    }
+    .inspect-name {
+      margin: 0;
+      font-size: 1.2rem;
+      color: var(--yellow);
+      line-height: 1.2;
+    }
+    .inspect-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .inspect-text {
+      background: #0b0f19;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      font-size: 0.88rem;
+      line-height: 1.5;
+      color: #d6e2fa;
+      white-space: pre-line;
+    }
+    .inspect-controls {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding-top: 6px;
+      border-top: 1px solid var(--border);
+    }
+    .inspect-stepper {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .inspect-stepper button {
+      width: 40px;
+      height: 40px;
+      font-size: 1.2rem;
+      padding: 0;
+    }
+    .inspect-stepper .count {
+      min-width: 32px;
+      text-align: center;
+      font-size: 1.2rem;
+      font-weight: 800;
+      color: var(--yellow);
+    }
+    a.official-link {
+      color: var(--cyan);
+      font-size: 0.84rem;
+      font-weight: 600;
+      text-decoration: none;
+    }
+    a.official-link:hover { text-decoration: underline; }
+
     textarea {
       width: 100%;
       min-height: 180px;
@@ -279,7 +525,7 @@
       opacity: 0;
       pointer-events: none;
       transition: opacity 0.2s;
-      z-index: 40;
+      z-index: 50;
     }
     .toast.show { opacity: 1; }
   </style>
@@ -289,6 +535,10 @@
     <div class="header-inner">
       <div class="top-row">
         <h1>⚡ Cyberpunk TCG Lab</h1>
+        <div class="tabs" role="tablist">
+          <button class="tab-btn active" id="tab-binder" role="tab" aria-selected="true">Binder</button>
+          <button class="tab-btn" id="tab-champion" role="tab" aria-selected="false">🏆 Champion Deck</button>
+        </div>
         <div class="stats">
           <span class="pill">Legends: <strong id="stat-legends">0</strong></span>
           <span class="pill">Main: <strong id="stat-main">0</strong></span>
@@ -304,29 +554,55 @@
   </header>
 
   <main>
-    <section class="results-panel" id="results-panel" style="display:none">
-      <div class="results-header">
-        <div class="results-title" id="results-title">🏆 Latest Recommended Deck</div>
-        <div class="actions">
-          <button id="btn-copy-deck">Copy Decklist</button>
-          <button id="btn-toggle-results">Show Decklist</button>
-        </div>
+    <section class="view active" id="view-binder">
+      <div class="controls">
+        <input type="search" id="search" placeholder="Search 150 cards by name, type, color, or rules text..." autocomplete="off" />
+        <div class="filter-row" id="color-filters"></div>
+        <div class="filter-row" id="type-filters"></div>
+        <div class="filter-row" id="owned-filters"></div>
       </div>
-      <p class="results-summary" id="results-summary"></p>
-      <div class="results-body" id="results-body">
+      <div class="binder-grid" id="card-grid"></div>
+    </section>
+
+    <section class="view" id="view-champion">
+      <div class="champ-header">
+        <div class="champ-top">
+          <div class="champ-title" id="results-title">🏆 Latest Recommended Deck</div>
+          <div class="actions">
+            <button id="btn-copy-deck">Copy Decklist</button>
+            <button id="btn-toggle-raw">Show Text</button>
+          </div>
+        </div>
+        <p class="champ-summary" id="results-summary">No tournament results available yet.</p>
         <pre class="decklist" id="results-decklist"></pre>
       </div>
+      <div id="champion-visual"></div>
     </section>
-
-    <section class="controls">
-      <input type="search" id="search" placeholder="Search 150 cards by name, tag, or text..." autocomplete="off" />
-      <div class="filter-row" id="color-filters"></div>
-      <div class="filter-row" id="type-filters"></div>
-      <div class="filter-row" id="owned-filters"></div>
-    </section>
-
-    <section class="grid" id="card-grid"></section>
   </main>
+
+  <dialog id="inspect-dialog">
+    <div class="inspect-body">
+      <div class="inspect-art">
+        <img id="inspect-img" alt="" />
+      </div>
+      <div class="inspect-info">
+        <div class="inspect-head">
+          <h2 class="inspect-name" id="inspect-name"></h2>
+          <button id="btn-inspect-close" aria-label="Close">✕</button>
+        </div>
+        <div class="inspect-pills" id="inspect-pills"></div>
+        <div class="inspect-text" id="inspect-text"></div>
+        <div class="inspect-controls">
+          <div class="inspect-stepper">
+            <button id="inspect-dec" aria-label="Decrease">−</button>
+            <span class="count" id="inspect-count">0</span>
+            <button id="inspect-inc" aria-label="Increase">+</button>
+          </div>
+          <a class="official-link" id="inspect-link" href="#" target="_blank" rel="noopener noreferrer">Official Card Page ↗</a>
+        </div>
+      </div>
+    </div>
+  </dialog>
 
   <dialog id="bulk-dialog">
     <h2 style="margin:0 0 6px; font-size:1rem; color:var(--yellow);">Bulk Add Booster Pulls / Choom.gg</h2>
@@ -346,18 +622,32 @@
   <script>
     const state = {
       cards: [],
+      cardById: new Map(),
+      cardLookup: new Map(),
       counts: {},
+      artUrls: {},
       collection: null,
       results: null,
       search: "",
       color: "All",
       type: "All",
       owned: "All",
+      tab: "binder",
+      inspectId: null,
+      artRefreshPromise: null,
     };
 
     const COLORS = ["All", "Blue", "Yellow", "Green", "Red"];
     const TYPES = ["All", "Legend", "Unit", "Gear", "Program"];
     const OWNED = ["All", "Owned", "Missing"];
+
+    function normalizeKey(str) {
+      return String(str || "")
+        .toLowerCase()
+        .replace(/['’`]/g, "")
+        .replace(/[^a-z0-9]+/g, " ")
+        .trim();
+    }
 
     function showToast(msg) {
       const el = document.getElementById("toast");
@@ -365,6 +655,87 @@
       el.classList.add("show");
       clearTimeout(showToast._t);
       showToast._t = setTimeout(() => el.classList.remove("show"), 2200);
+    }
+
+    function buildCardIndexes(cards) {
+      state.cardById = new Map();
+      state.cardLookup = new Map();
+      for (const c of cards) {
+        state.cardById.set(c.id, c);
+        state.cardLookup.set(c.id, c);
+        state.cardLookup.set(normalizeKey(c.id), c);
+        if (c.displayName) state.cardLookup.set(normalizeKey(c.displayName), c);
+        if (c.name && !c.subname) state.cardLookup.set(normalizeKey(c.name), c);
+        if (c.name && c.subname) {
+          state.cardLookup.set(normalizeKey(`${c.name} ${c.subname}`), c);
+          state.cardLookup.set(normalizeKey(`${c.name}: ${c.subname}`), c);
+          state.cardLookup.set(normalizeKey(`${c.name} - ${c.subname}`), c);
+        }
+      }
+    }
+
+    async function fetchArt(force = false) {
+      if (state.artRefreshPromise) return state.artRefreshPromise;
+      state.artRefreshPromise = fetch(force ? "/api/art?force=1" : "/api/art")
+        .then((r) => r.json())
+        .then((data) => {
+          if (data && data.urls && typeof data.urls === "object") {
+            state.artUrls = data.urls;
+            updateVisibleImages();
+          }
+          return data;
+        })
+        .catch(() => null)
+        .finally(() => {
+          state.artRefreshPromise = null;
+        });
+      return state.artRefreshPromise;
+    }
+
+    function updateVisibleImages() {
+      document.querySelectorAll("img[data-card-id]").forEach((img) => {
+        const id = img.dataset.cardId;
+        const url = state.artUrls[id];
+        if (url && img.src !== url) {
+          img.style.opacity = "1";
+          img.src = url;
+        }
+      });
+      if (state.inspectId) {
+        const img = document.getElementById("inspect-img");
+        const url = state.artUrls[state.inspectId];
+        if (url && img.src !== url) img.src = url;
+      }
+    }
+
+    function attachArtImage(img, card) {
+      img.dataset.cardId = card.id;
+      img.alt = card.displayName || card.name || "";
+      img.loading = "lazy";
+      img.decoding = "async";
+      const url = state.artUrls[card.id];
+      if (url) {
+        img.src = url;
+      } else {
+        img.style.opacity = "0";
+      }
+      img.onload = () => {
+        img.style.opacity = "1";
+      };
+      img.onerror = async () => {
+        if (img.dataset.retried === "1") {
+          img.style.opacity = "0";
+          return;
+        }
+        img.dataset.retried = "1";
+        await fetchArt(true);
+        const fresh = state.artUrls[card.id];
+        if (fresh && fresh !== img.src) {
+          img.src = fresh;
+        } else {
+          img.style.opacity = "0";
+        }
+      };
     }
 
     function renderFilterRow(containerId, items, key) {
@@ -389,12 +760,36 @@
       document.getElementById("stat-showing").textContent = shownCount;
     }
 
+    function updateCardElement(id) {
+      const qty = state.counts[id] || 0;
+      const el = document.querySelector(`.binder-card[data-card-id="${CSS.escape(id)}"]`);
+      if (el) {
+        el.classList.toggle("owned", qty > 0);
+        el.classList.toggle("unowned", qty === 0);
+        const countEl = el.querySelector(".bar-count");
+        if (countEl) countEl.textContent = String(qty);
+        const badge = el.querySelector(".qty-badge");
+        if (qty > 0) {
+          if (badge) {
+            badge.textContent = `×${qty}`;
+            badge.style.display = "";
+          }
+        } else if (badge) {
+          badge.style.display = "none";
+        }
+      }
+      if (state.inspectId === id) {
+        document.getElementById("inspect-count").textContent = String(qty);
+      }
+    }
+
     async function adjustCard(id, delta) {
       const prev = state.counts[id] || 0;
       const next = Math.max(0, Math.min(99, prev + delta));
       if (next === prev) return;
       state.counts[id] = next;
-      renderCards();
+      if (state.owned !== "All") renderCards();
+      else updateCardElement(id);
       try {
         const res = await fetch("/api/card", {
           method: "POST",
@@ -405,13 +800,72 @@
         if (!res.ok) throw new Error(data.error || "Update failed");
         state.collection = data.collection;
         state.counts = { ...data.collection.counts };
-        renderCards();
+        if (state.owned !== "All") renderCards();
+        else {
+          updateCardElement(id);
+          updateStats(document.querySelectorAll("#card-grid .binder-card").length);
+        }
       } catch (err) {
         state.counts[id] = prev;
         renderCards();
         showToast("Error: " + err.message);
       }
     }
+
+    const inspectDialog = document.getElementById("inspect-dialog");
+
+    function openInspect(cardId) {
+      const c = state.cardById.get(cardId);
+      if (!c) return;
+      state.inspectId = cardId;
+      document.getElementById("inspect-name").textContent = c.displayName || c.name;
+      const img = document.getElementById("inspect-img");
+      img.dataset.retried = "";
+      attachArtImage(img, c);
+
+      const pills = document.getElementById("inspect-pills");
+      pills.innerHTML = "";
+      const metaItems = [
+        c.color,
+        c.type,
+        c.cost != null ? `Cost ${c.cost}` : null,
+        c.power != null ? `Power ${c.power}` : null,
+        c.ram != null ? `RAM ${c.ram}` : null,
+        c.rarity,
+        c.number ? `#${c.number}` : null,
+      ].filter(Boolean);
+      for (const m of metaItems) {
+        const span = document.createElement("span");
+        span.className = "pill";
+        span.textContent = m;
+        pills.appendChild(span);
+      }
+
+      document.getElementById("inspect-text").textContent = c.text || "No rules text.";
+      document.getElementById("inspect-count").textContent = String(state.counts[c.id] || 0);
+      const link = document.getElementById("inspect-link");
+      if (c.url) {
+        link.href = c.url;
+        link.style.display = "";
+      } else {
+        link.style.display = "none";
+      }
+      inspectDialog.showModal();
+    }
+
+    document.getElementById("btn-inspect-close").onclick = () => inspectDialog.close();
+    inspectDialog.addEventListener("click", (e) => {
+      if (e.target === inspectDialog) inspectDialog.close();
+    });
+    inspectDialog.addEventListener("close", () => {
+      state.inspectId = null;
+    });
+    document.getElementById("inspect-dec").onclick = () => {
+      if (state.inspectId) adjustCard(state.inspectId, -1);
+    };
+    document.getElementById("inspect-inc").onclick = () => {
+      if (state.inspectId) adjustCard(state.inspectId, 1);
+    };
 
     function renderCards() {
       const q = state.search.trim().toLowerCase();
@@ -422,7 +876,7 @@
         if (state.owned === "Owned" && qty === 0) return false;
         if (state.owned === "Missing" && qty > 0) return false;
         if (q) {
-          const hay = `${c.displayName} ${c.type} ${c.color} ${(c.tags || []).join(" ")} ${c.text || ""}`.toLowerCase();
+          const hay = `${c.displayName} ${c.type} ${c.color} ${c.rarity || ""} ${c.number || ""} ${c.text || ""}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
@@ -432,53 +886,161 @@
       const grid = document.getElementById("card-grid");
       grid.innerHTML = "";
 
+      const frag = document.createDocumentFragment();
       for (const c of filtered) {
         const qty = state.counts[c.id] || 0;
         const card = document.createElement("article");
-        card.className = `card color-${c.color}${qty > 0 ? " owned" : ""}`;
+        card.className = `binder-card color-${c.color} ${qty > 0 ? "owned" : "unowned"}`;
+        card.dataset.cardId = c.id;
 
-        const costStr = c.cost != null ? `Cost ${c.cost}` : "";
-        const powStr = c.power != null ? `Pow ${c.power}` : "";
-        const meta = [c.color, c.type, costStr, powStr, c.rarity].filter(Boolean).join(" · ");
+        const artWrap = document.createElement("div");
+        artWrap.className = "art-wrap";
+        artWrap.title = `${c.displayName} — click to inspect`;
+        artWrap.onclick = () => openInspect(c.id);
 
-        card.innerHTML = `
-          <div class="card-top">
-            <div>
-              <div class="card-name"></div>
-              <div class="card-meta"></div>
-            </div>
-            <div class="stepper">
-              <button class="dec" aria-label="Decrease">−</button>
-              <span class="count">${qty}</span>
-              <button class="inc" aria-label="Increase">+</button>
-            </div>
-          </div>
-          <div class="card-text"></div>
+        const fb = document.createElement("div");
+        fb.className = "art-fallback";
+        fb.innerHTML = `
+          <div class="fb-top"><span>${c.color || ""}</span><span>${c.type || ""}</span></div>
+          <div class="fb-name"></div>
+          <div class="fb-num"></div>
         `;
-        card.querySelector(".card-name").textContent = c.displayName;
-        card.querySelector(".card-meta").textContent = meta;
-        card.querySelector(".card-text").textContent = c.text || "";
-        card.querySelector(".dec").onclick = () => adjustCard(c.id, -1);
-        card.querySelector(".inc").onclick = () => adjustCard(c.id, 1);
-        grid.appendChild(card);
+        fb.querySelector(".fb-name").textContent = c.displayName || c.name;
+        fb.querySelector(".fb-num").textContent = [c.rarity, c.number ? `#${c.number}` : ""].filter(Boolean).join(" · ");
+
+        const img = document.createElement("img");
+        attachArtImage(img, c);
+
+        const badge = document.createElement("span");
+        badge.className = "qty-badge";
+        badge.textContent = `×${qty}`;
+        if (qty === 0) badge.style.display = "none";
+
+        artWrap.appendChild(fb);
+        artWrap.appendChild(img);
+        artWrap.appendChild(badge);
+
+        const bar = document.createElement("div");
+        bar.className = "card-bar";
+        bar.innerHTML = `
+          <button class="dec" aria-label="Decrease">−</button>
+          <span class="bar-count">${qty}</span>
+          <button class="inc" aria-label="Increase">+</button>
+        `;
+        bar.querySelector(".dec").onclick = (e) => {
+          e.stopPropagation();
+          adjustCard(c.id, -1);
+        };
+        bar.querySelector(".inc").onclick = (e) => {
+          e.stopPropagation();
+          adjustCard(c.id, 1);
+        };
+
+        card.appendChild(artWrap);
+        card.appendChild(bar);
+        frag.appendChild(card);
       }
+      grid.appendChild(frag);
+    }
+
+    function parseDecklistSections(decklistText) {
+      const sections = [];
+      let current = { title: "Deck", items: [] };
+      for (const raw of String(decklistText || "").split(/\r?\n/)) {
+        const line = raw.trim();
+        if (!line || line.startsWith("#")) continue;
+        if (line.startsWith("//")) {
+          if (current.items.length) sections.push(current);
+          current = { title: line.replace(/^\/\/\s*/, ""), items: [] };
+          continue;
+        }
+        const m = line.match(/^(\d+)\s*[xX]?\s+(.+)$/);
+        if (!m) continue;
+        const qty = Number(m[1]);
+        const name = m[2].trim();
+        const card = state.cardLookup.get(normalizeKey(name));
+        if (card) current.items.push({ card, qty });
+      }
+      if (current.items.length) sections.push(current);
+      return sections;
     }
 
     function renderResults() {
-      const panel = document.getElementById("results-panel");
-      if (!state.results || state.results.empty || !state.results.champion) {
-        panel.style.display = "none";
+      const r = state.results;
+      const container = document.getElementById("champion-visual");
+      container.innerHTML = "";
+      if (!r || r.empty || !r.champion) {
+        document.getElementById("results-title").textContent = "🏆 Latest Recommended Deck";
+        document.getElementById("results-summary").textContent = "No tournament results available yet.";
+        document.getElementById("results-decklist").textContent = "";
         return;
       }
-      panel.style.display = "block";
-      const r = state.results;
+
       document.getElementById("results-title").textContent =
         `🏆 ${r.champion.name || "Latest Recommended Deck"}`;
       document.getElementById("results-summary").textContent =
         r.summary || `Updated ${r.generatedAt || ""}`;
       document.getElementById("results-decklist").textContent =
         r.champion.decklistText || "";
+
+      const sections = parseDecklistSections(r.champion.decklistText || "");
+      for (const sec of sections) {
+        const heading = document.createElement("div");
+        heading.className = "champ-section-title";
+        heading.textContent = sec.title;
+        container.appendChild(heading);
+
+        const grid = document.createElement("div");
+        grid.className = "champ-grid";
+        for (const { card, qty } of sec.items) {
+          const el = document.createElement("article");
+          el.className = `binder-card owned color-${card.color}`;
+
+          const artWrap = document.createElement("div");
+          artWrap.className = "art-wrap";
+          artWrap.onclick = () => openInspect(card.id);
+
+          const fb = document.createElement("div");
+          fb.className = "art-fallback";
+          fb.innerHTML = `<div class="fb-top"><span>${card.color || ""}</span><span>${card.type || ""}</span></div><div class="fb-name"></div>`;
+          fb.querySelector(".fb-name").textContent = card.displayName || card.name;
+
+          const img = document.createElement("img");
+          attachArtImage(img, card);
+
+          const badge = document.createElement("span");
+          badge.className = "qty-badge";
+          badge.textContent = `×${qty}`;
+
+          artWrap.appendChild(fb);
+          artWrap.appendChild(img);
+          artWrap.appendChild(badge);
+
+          const cap = document.createElement("div");
+          cap.className = "champ-card-caption";
+          cap.textContent = card.displayName || card.name;
+          cap.title = card.displayName || card.name;
+
+          el.appendChild(artWrap);
+          el.appendChild(cap);
+          grid.appendChild(el);
+        }
+        container.appendChild(grid);
+      }
     }
+
+    function setTab(tab) {
+      state.tab = tab;
+      document.getElementById("tab-binder").classList.toggle("active", tab === "binder");
+      document.getElementById("tab-champion").classList.toggle("active", tab === "champion");
+      document.getElementById("tab-binder").setAttribute("aria-selected", String(tab === "binder"));
+      document.getElementById("tab-champion").setAttribute("aria-selected", String(tab === "champion"));
+      document.getElementById("view-binder").classList.toggle("active", tab === "binder");
+      document.getElementById("view-champion").classList.toggle("active", tab === "champion");
+    }
+
+    document.getElementById("tab-binder").onclick = () => setTab("binder");
+    document.getElementById("tab-champion").onclick = () => setTab("champion");
 
     function downloadFile(filename, content, mime) {
       const blob = new Blob([content], { type: mime });
@@ -495,10 +1057,10 @@
       renderCards();
     });
 
-    document.getElementById("btn-toggle-results").onclick = () => {
-      const body = document.getElementById("results-body");
-      const open = body.classList.toggle("open");
-      document.getElementById("btn-toggle-results").textContent = open ? "Hide Decklist" : "Show Decklist";
+    document.getElementById("btn-toggle-raw").onclick = () => {
+      const pre = document.getElementById("results-decklist");
+      const open = pre.classList.toggle("open");
+      document.getElementById("btn-toggle-raw").textContent = open ? "Hide Text" : "Show Text";
     };
 
     document.getElementById("btn-copy-deck").onclick = async () => {
@@ -513,12 +1075,11 @@
     };
 
     document.getElementById("btn-export-txt").onclick = () => {
-      const byId = new Map(state.cards.map((c) => [c.id, c]));
       const legends = [];
       const main = [];
       for (const [id, qty] of Object.entries(state.counts).sort()) {
         if (qty <= 0) continue;
-        const c = byId.get(id);
+        const c = state.cardById.get(id);
         if (!c) continue;
         (c.type === "Legend" ? legends : main).push(`${qty} ${c.displayName}`);
       }
@@ -567,11 +1128,18 @@
         fetch("/api/results").then((r) => r.json()),
       ]);
       state.cards = cardsRes.cards || [];
+      buildCardIndexes(state.cards);
       state.collection = colRes;
       state.counts = { ...(colRes.counts || {}) };
       state.results = resRes;
       renderResults();
       renderCards();
+
+      // Load live signed card art URLs and quietly refresh every 4 minutes
+      await fetchArt(false);
+      setInterval(() => {
+        if (!document.hidden) fetchArt(false);
+      }, 4 * 60 * 1000);
     }
 
     init();
