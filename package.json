@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node src/server.mjs",
     "optimize": "node sim/auto-optimize.mjs",
-    "smoke": "node -e 'import(\"./src/server.mjs\").then(() => process.exit(0))'"
+    "smoke": "node -e 'import(\"./src/server.mjs\").then(() => process.exit(0))'",
+    "test": "node --test test/*.test.mjs"
   },
   "engines": {
     "node": ">=22.0.0"

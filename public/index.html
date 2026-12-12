@@ -75,7 +75,20 @@
       font-size: 0.84rem;
       font-weight: 700;
       cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
     }
+    .tab-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      display: none;
+    }
+    .tab-dot.status-current { display: inline-block; background: var(--green); }
+    .tab-dot.status-legacy { display: inline-block; background: var(--yellow); }
+    .tab-dot.status-stale { display: inline-block; background: var(--red); }
+    .tab-dot.status-no-viable-trio { display: inline-block; background: var(--magenta); }
     .tab-btn.active {
       background: var(--surface-2);
       color: var(--cyan);
@@ -317,9 +330,20 @@
       padding: 14px 16px;
       margin-bottom: 16px;
     }
+    .champ-header.status-current { border-color: rgba(5, 255, 161, 0.45); }
+    .champ-header.status-legacy { border-color: rgba(252, 238, 9, 0.45); }
+    .champ-header.status-stale { border-color: rgba(255, 56, 100, 0.55); }
+    .champ-header.status-no-viable-trio { border-color: rgba(255, 42, 109, 0.55); }
+    .champ-header.status-missing { border-color: var(--border); }
     .champ-top {
       display: flex;
       justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .champ-title-wrap {
+      display: flex;
       align-items: center;
       gap: 10px;
       flex-wrap: wrap;
@@ -331,12 +355,52 @@
       text-transform: uppercase;
       letter-spacing: 0.05em;
     }
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 800;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--muted);
+    }
+    .status-badge.status-current {
+      border-color: rgba(5, 255, 161, 0.55);
+      background: rgba(5, 255, 161, 0.12);
+      color: var(--green);
+    }
+    .status-badge.status-legacy {
+      border-color: rgba(252, 238, 9, 0.55);
+      background: rgba(252, 238, 9, 0.12);
+      color: var(--yellow);
+    }
+    .status-badge.status-stale {
+      border-color: rgba(255, 56, 100, 0.6);
+      background: rgba(255, 56, 100, 0.14);
+      color: var(--red);
+    }
+    .status-badge.status-no-viable-trio {
+      border-color: rgba(255, 42, 109, 0.6);
+      background: rgba(255, 42, 109, 0.14);
+      color: var(--magenta);
+    }
     .champ-summary {
       font-size: 0.86rem;
       color: var(--text);
       margin: 8px 0 0;
       line-height: 1.45;
     }
+    .champ-meta {
+      font-size: 0.78rem;
+      color: var(--muted);
+      margin: 6px 0 0;
+      line-height: 1.4;
+    }
+    .champ-meta:empty { display: none; }
     .champ-section-title {
       font-size: 0.82rem;
       font-weight: 800;
@@ -537,7 +601,7 @@
         <h1>⚡ Cyberpunk TCG Lab</h1>
         <div class="tabs" role="tablist">
           <button class="tab-btn active" id="tab-binder" role="tab" aria-selected="true">Binder</button>
-          <button class="tab-btn" id="tab-champion" role="tab" aria-selected="false">🏆 Champion Deck</button>
+          <button class="tab-btn" id="tab-champion" role="tab" aria-selected="false">🏆 Champion Deck <span class="tab-dot" id="tab-champion-dot" aria-hidden="true"></span></button>
         </div>
         <div class="stats">
           <span class="pill">Legends: <strong id="stat-legends">0</strong></span>
@@ -565,15 +629,19 @@
     </section>
 
     <section class="view" id="view-champion">
-      <div class="champ-header">
+      <div class="champ-header" id="results-header">
         <div class="champ-top">
-          <div class="champ-title" id="results-title">🏆 Latest Recommended Deck</div>
+          <div class="champ-title-wrap">
+            <div class="champ-title" id="results-title">🏆 Latest Recommended Deck</div>
+            <span class="status-badge" id="results-status">No Results</span>
+          </div>
           <div class="actions">
             <button id="btn-copy-deck">Copy Decklist</button>
             <button id="btn-toggle-raw">Show Text</button>
           </div>
         </div>
         <p class="champ-summary" id="results-summary">No tournament results available yet.</p>
+        <p class="champ-meta" id="results-meta"></p>
         <pre class="decklist" id="results-decklist"></pre>
       </div>
       <div id="champion-visual"></div>
@@ -635,6 +703,8 @@
       tab: "binder",
       inspectId: null,
       artRefreshPromise: null,
+      mutationSeq: 0,
+      appliedSeq: 0,
     };
 
     const COLORS = ["All", "Blue", "Yellow", "Green", "Red"];
@@ -783,10 +853,27 @@
       }
     }
 
+    async function refreshResults() {
+      const seq = state.mutationSeq;
+      try {
+        const res = await fetch("/api/results");
+        if (!res.ok) return null;
+        const data = await res.json();
+        if (seq === state.mutationSeq) {
+          state.results = data;
+          renderResults();
+        }
+        return data;
+      } catch {
+        return null;
+      }
+    }
+
     async function adjustCard(id, delta) {
       const prev = state.counts[id] || 0;
       const next = Math.max(0, Math.min(99, prev + delta));
       if (next === prev) return;
+      const seq = ++state.mutationSeq;
       state.counts[id] = next;
       if (state.owned !== "All") renderCards();
       else updateCardElement(id);
@@ -798,16 +885,26 @@
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || "Update failed");
+        if (seq < state.appliedSeq) return;
+        state.appliedSeq = seq;
         state.collection = data.collection;
         state.counts = { ...data.collection.counts };
+        if (data.results) {
+          state.results = data.results;
+          renderResults();
+        } else {
+          await refreshResults();
+        }
         if (state.owned !== "All") renderCards();
         else {
           updateCardElement(id);
           updateStats(document.querySelectorAll("#card-grid .binder-card").length);
         }
       } catch (err) {
-        state.counts[id] = prev;
-        renderCards();
+        if (seq >= state.appliedSeq) {
+          state.counts[id] = prev;
+          renderCards();
+        }
         showToast("Error: " + err.message);
       }
     }
@@ -965,23 +1062,102 @@
       return sections;
     }
 
+    function getResultsStatus(r) {
+      if (r?.freshness?.status) return r.freshness.status;
+      if (!r || r.empty) return "missing";
+      if (r.status === "no_viable_trio") return "no_viable_trio";
+      if (r.status === "stale") return "stale";
+      if (r.champion) return "legacy";
+      return "missing";
+    }
+
     function renderResults() {
       const r = state.results;
+      const status = getResultsStatus(r);
+      const statusClass = `status-${status.replace(/_/g, "-")}`;
       const container = document.getElementById("champion-visual");
+      const headerEl = document.getElementById("results-header");
+      const badgeEl = document.getElementById("results-status");
+      const titleEl = document.getElementById("results-title");
+      const summaryEl = document.getElementById("results-summary");
+      const metaEl = document.getElementById("results-meta");
+      const decklistEl = document.getElementById("results-decklist");
+      const copyBtn = document.getElementById("btn-copy-deck");
+      const toggleBtn = document.getElementById("btn-toggle-raw");
+      const tabDot = document.getElementById("tab-champion-dot");
+
       container.innerHTML = "";
-      if (!r || r.empty || !r.champion) {
-        document.getElementById("results-title").textContent = "🏆 Latest Recommended Deck";
-        document.getElementById("results-summary").textContent = "No tournament results available yet.";
-        document.getElementById("results-decklist").textContent = "";
+      decklistEl.classList.remove("open");
+      toggleBtn.textContent = "Show Text";
+      headerEl.className = `champ-header ${statusClass}`;
+      badgeEl.className = `status-badge ${statusClass}`;
+      tabDot.className = `tab-dot ${statusClass}`;
+
+      const hasRenderableChampion =
+        (status === "current" || status === "legacy") && Boolean(r?.champion?.decklistText);
+      copyBtn.style.display = hasRenderableChampion ? "" : "none";
+      toggleBtn.style.display = hasRenderableChampion ? "" : "none";
+      copyBtn.disabled = !hasRenderableChampion;
+      toggleBtn.disabled = !hasRenderableChampion;
+
+      if (status === "stale") {
+        badgeEl.textContent = "Stale";
+        tabDot.title = "Champion deck is stale";
+        titleEl.textContent = "Champion Deck Out of Date";
+        summaryEl.textContent =
+          r?.freshness?.reason || "Your collection has changed since the last optimization.";
+        metaEl.textContent =
+          "Previous champion is hidden because it no longer matches your current collection. Re-run the optimizer to generate an up-to-date deck.";
+        decklistEl.textContent = "";
         return;
       }
 
-      document.getElementById("results-title").textContent =
-        `🏆 ${r.champion.name || "Latest Recommended Deck"}`;
-      document.getElementById("results-summary").textContent =
-        r.summary || `Updated ${r.generatedAt || ""}`;
-      document.getElementById("results-decklist").textContent =
-        r.champion.decklistText || "";
+      if (status === "no_viable_trio") {
+        badgeEl.textContent = "No Viable Trio";
+        tabDot.title = "No viable Legend trio";
+        titleEl.textContent = "No Viable Deck Available";
+        summaryEl.textContent =
+          r?.summary ||
+          r?.freshness?.reason ||
+          "No viable Legend trios with at least 40 matching main-deck cards in the current collection.";
+        metaEl.textContent =
+          "Add at least 3 Legends and 40 matching-color main-deck cards (max 3 copies per card), then re-run the optimizer.";
+        decklistEl.textContent = "";
+        return;
+      }
+
+      if (!hasRenderableChampion) {
+        badgeEl.textContent = "No Results";
+        tabDot.title = "";
+        titleEl.textContent = "No Optimization Results Yet";
+        summaryEl.textContent =
+          r?.freshness?.reason || "No optimization results available yet.";
+        metaEl.textContent =
+          "Run the optimizer once your collection has at least 3 Legends and 40 matching main-deck cards.";
+        decklistEl.textContent = "";
+        return;
+      }
+
+      if (status === "legacy") {
+        badgeEl.textContent = "Legacy Report";
+        tabDot.title = "Legacy report (pending optimization)";
+        titleEl.textContent = `Legacy Report — ${r.champion.name || "Previous Deck"}`;
+        summaryEl.textContent = r.summary || `Updated ${r.generatedAt || ""}`;
+        metaEl.textContent =
+          r?.freshness?.reason ||
+          "Legacy report from before optimizer fingerprinting; waiting for a fresh optimization run.";
+      } else {
+        badgeEl.textContent = "Current";
+        tabDot.title = "Champion deck is up to date";
+        titleEl.textContent = `🏆 ${r.champion.name || "Latest Recommended Deck"}`;
+        summaryEl.textContent = r.summary || `Updated ${r.generatedAt || ""}`;
+        const metaParts = [];
+        if (r.simSettings?.bot) metaParts.push(`Bot: ${r.simSettings.bot}`);
+        if (r.generatedAt) metaParts.push(`Updated: ${new Date(r.generatedAt).toLocaleString()}`);
+        metaEl.textContent = metaParts.join(" · ");
+      }
+
+      decklistEl.textContent = r.champion.decklistText || "";
 
       const sections = parseDecklistSections(r.champion.decklistText || "");
       for (const sec of sections) {
@@ -1037,6 +1213,9 @@
       document.getElementById("tab-champion").setAttribute("aria-selected", String(tab === "champion"));
       document.getElementById("view-binder").classList.toggle("active", tab === "binder");
       document.getElementById("view-champion").classList.toggle("active", tab === "champion");
+      if (tab === "champion") {
+        refreshResults();
+      }
     }
 
     document.getElementById("tab-binder").onclick = () => setTab("binder");
@@ -1064,6 +1243,8 @@
     };
 
     document.getElementById("btn-copy-deck").onclick = async () => {
+      const status = getResultsStatus(state.results);
+      if (status !== "current" && status !== "legacy") return;
       const txt = state.results?.champion?.decklistText || "";
       if (!txt) return;
       await navigator.clipboard.writeText(txt);
@@ -1095,25 +1276,39 @@
     document.getElementById("btn-bulk-cancel").onclick = () => bulkDialog.close();
     document.getElementById("btn-bulk-submit").onclick = async () => {
       const text = document.getElementById("bulk-text").value;
-      const res = await fetch("/api/bulk-add", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        document.getElementById("bulk-feedback").textContent = "Error: " + (data.error || "Failed");
-        return;
-      }
-      state.collection = data.collection;
-      state.counts = { ...data.collection.counts };
-      renderCards();
-      const msg = `Added ${data.addedCount} cards (${data.matched.length} lines matched, ${data.unmatched.length} unmatched).`;
-      document.getElementById("bulk-feedback").textContent =
-        data.unmatched.length ? `${msg} Unmatched: ${data.unmatched.join(", ")}` : msg;
-      if (data.unmatched.length === 0) {
-        document.getElementById("bulk-text").value = "";
-        showToast(msg);
+      const seq = ++state.mutationSeq;
+      try {
+        const res = await fetch("/api/bulk-add", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          document.getElementById("bulk-feedback").textContent = "Error: " + (data.error || "Failed");
+          return;
+        }
+        if (seq >= state.appliedSeq) {
+          state.appliedSeq = seq;
+          state.collection = data.collection;
+          state.counts = { ...data.collection.counts };
+          if (data.results) {
+            state.results = data.results;
+            renderResults();
+          } else {
+            await refreshResults();
+          }
+          renderCards();
+        }
+        const msg = `Added ${data.addedCount} cards (${data.matched.length} lines matched, ${data.unmatched.length} unmatched).`;
+        document.getElementById("bulk-feedback").textContent =
+          data.unmatched.length ? `${msg} Unmatched: ${data.unmatched.join(", ")}` : msg;
+        if (data.unmatched.length === 0) {
+          document.getElementById("bulk-text").value = "";
+          showToast(msg);
+        }
+      } catch (err) {
+        document.getElementById("bulk-feedback").textContent = "Error: " + (err?.message || "Failed");
       }
     };
 
