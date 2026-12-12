@@ -860,12 +860,19 @@
       return result;
     }
 
+    async function readJson(url) {
+      const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      return res.json();
+    }
+
     function refreshResults() {
       return inOrder(async () => {
-        const res = await fetch("/api/results");
-        if (res.ok) {
-          state.results = await res.json();
-          renderResults();
+        try {
+          applyCollection(await readJson("/api/snapshot"));
+          renderCards();
+        } catch {
+          showToast("Could not refresh the collection and results. Please try again.");
         }
       });
     }
@@ -1105,9 +1112,9 @@
         tabDot.title = "Champion deck is stale";
         titleEl.textContent = "Champion Deck Out of Date";
         summaryEl.textContent =
-          r?.freshness?.reason || "Your collection has changed since the last optimization.";
+          r?.freshness?.reason || "The saved recommendation is out of date.";
         metaEl.textContent =
-          "Previous champion is hidden because it no longer matches your current collection. Re-run the optimizer to generate an up-to-date deck.";
+          "Re-run the optimizer to generate an up-to-date deck.";
         decklistEl.textContent = "";
         return;
       }
@@ -1297,7 +1304,8 @@
         document.getElementById("bulk-feedback").textContent =
           data.unmatched.length ? `${msg} Unmatched: ${data.unmatched.join(", ")}` : msg;
         if (data.unmatched.length === 0) {
-          document.getElementById("bulk-text").value = "";
+          const draft = document.getElementById("bulk-text");
+          if (draft.value === text) draft.value = "";
           showToast(msg);
         }
       } catch (err) {
@@ -1310,27 +1318,23 @@
       renderFilterRow("type-filters", TYPES, "type");
       renderFilterRow("owned-filters", OWNED, "owned");
 
-      const [cardsRes, colRes, resRes] = await Promise.all([
-        fetch("/api/cards").then((r) => r.json()),
-        fetch("/api/collection").then((r) => r.json()),
-        fetch("/api/results").then((r) => r.json()),
+      const [cardsRes, snapshot] = await Promise.all([
+        readJson("/api/cards"),
+        readJson("/api/snapshot"),
       ]);
       state.cards = cardsRes.cards || [];
       buildCardIndexes(state.cards);
-      state.collection = colRes;
-      state.counts = { ...(colRes.counts || {}) };
-      state.results = resRes;
-      renderResults();
+      applyCollection(snapshot);
       renderCards();
 
       // Load live signed card art URLs and quietly refresh every 4 minutes
-      await fetchArt(false);
+      void fetchArt(false);
       setInterval(() => {
         if (!document.hidden) fetchArt(false);
       }, 4 * 60 * 1000);
     }
 
-    init();
+    inOrder(init).catch(() => showToast("Could not load the collection. Please reload."));
   </script>
 </body>
 </html>

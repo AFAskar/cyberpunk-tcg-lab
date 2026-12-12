@@ -1,3 +1,6 @@
+import { execFile } from "node:child_process";
+import { createServer } from "node:http";
+import { promisify } from "node:util";
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -44,6 +47,7 @@ function optimize(server, workerFn, options = {}) {
     trackerUrl: server.baseUrl,
     simSettings: TINY_SIM_SETTINGS,
     workerFn,
+    force: false,
     logger: QUIET_LOGGER,
     ...options,
   });
@@ -200,6 +204,15 @@ test("legacy seed report is preserved with clear legacy status, ignores last-sim
     assert.equal(afterRun1.freshness.isCurrent, true);
     assert.equal(afterRun1.fingerprint, run1.fingerprint);
     assert.ok(afterRun1.champion?.decklistText);
+
+    const unsupported = structuredClone(afterRun1);
+    unsupported.simSettings.bot = "unknown";
+    unsupported.fingerprint = computeOptimizationFingerprint(unsupported);
+    const rejected = await apiJson(srv.baseUrl, "/api/results", {
+      method: "POST", body: JSON.stringify(unsupported),
+    });
+    assert.equal(rejected.status, 422);
+    assert.equal((await apiJson(srv.baseUrl, "/api/results")).body.fingerprint, run1.fingerprint);
 
     const badDeck = structuredClone(afterRun1);
     badDeck.champion.main.fill(badDeck.champion.main[0]);
@@ -391,7 +404,14 @@ test("stale results and no-viable-trio do not show outdated champion as current;
 
     // Run optimizer -> records explicit no_viable_trio replacing old champion
     worker.resetCalls();
-    const noTrioRun = await optimize(srv, worker);
+    const noTrioRun = await optimize(srv, worker, {
+      async fetchImpl(url, init) {
+        const response = await fetch(url, init);
+        if (init?.method !== "POST") return response;
+        await response.body.cancel();
+        return new Response(null, { status: response.status });
+      },
+    });
     assert.equal(noTrioRun.action, "updated");
     assert.equal(noTrioRun.status, "no_viable_trio");
     assert.equal(worker.getCalls(), 0);
@@ -751,7 +771,10 @@ test("UI script updates champion view immediately on card and bulk mutations and
     };
 
     const intervals = [];
+    const cardsReady = Promise.withResolvers();
+    const startupCalls = [];
     const context = {
+      AbortSignal,
       document: mockDocument,
       CSS: { escape: (s) => String(s) },
       navigator: { clipboard: { writeText: async () => {} } },
@@ -766,6 +789,8 @@ test("UI script updates champion view immediately on card and bulk mutations and
       clearInterval: () => {},
       console,
       fetch: async (url, init) => {
+        startupCalls.push(url);
+        if (url === "/api/cards") await cardsReady.promise;
         // Keep completely offline: stub /api/art instead of hitting netdeck.gg
         if (String(url).startsWith("/api/art")) {
           return { ok: true, status: 200, json: async () => ({ urls: {}, count: 0 }) };
@@ -774,10 +799,17 @@ test("UI script updates champion view immediately on card and bulk mutations and
       },
     };
 
-    await vm.runInNewContext(
-      inlineScript.replace("    init();", "globalThis.__testHooks = { state, adjustCard, setTab, refreshResults }; init();"),
+    const loading = vm.runInNewContext(
+      inlineScript.replace("    inOrder(init)", "globalThis.__testHooks = { state, adjustCard, setTab, refreshResults }; inOrder(init)"),
       context,
     );
+    const earlyEdit = context.__testHooks.adjustCard("floor_it", 1);
+    await Promise.resolve();
+    assert.deepEqual(startupCalls, ["/api/cards", "/api/snapshot"]);
+    cardsReady.resolve();
+    await Promise.all([loading, earlyEdit]);
+    assert.equal(byId.get("results-status").textContent, "Stale");
+    await context.__testHooks.adjustCard("floor_it", -1);
 
     // Initial state: legacy seed report clearly badged as Legacy Report
     assert.equal(byId.get("results-status").textContent, "Legacy Report");
@@ -801,17 +833,47 @@ test("UI script updates champion view immediately on card and bulk mutations and
     await started.promise;
     byId.get("bulk-text").value = "1 Delamain Cab";
     const bulk = byId.get("btn-bulk-submit").onclick();
+    byId.get("bulk-text").value = "New unsent draft";
     const refresh = context.__testHooks.refreshResults();
     await Promise.resolve();
     assert.deepEqual(calls, ["/api/card"]);
     resume.resolve();
     await Promise.all([edit, bulk, refresh]);
-    assert.deepEqual(calls, ["/api/card", "/api/bulk-add", "/api/results"]);
+    assert.deepEqual(calls, ["/api/card", "/api/bulk-add", "/api/snapshot"]);
+    assert.equal(byId.get("bulk-text").value, "New unsent draft");
     context.fetch = realFetch;
     assert.equal(byId.get("results-status").textContent, "Stale");
     assert.equal(byId.get("champion-visual").children.length, 0);
     assert.equal(byId.get("results-decklist").textContent, "");
     assert.equal(byId.get("btn-copy-deck").disabled, true);
+
+    // A stalled response body must release the queue when its deadline expires.
+    const deadline = new AbortController();
+    context.AbortSignal = { timeout: () => deadline.signal };
+    const reading = Promise.withResolvers();
+    context.fetch = (url, init) => url !== "/api/snapshot" ? realFetch(url, init) : {
+      ok: true,
+      json() {
+        reading.resolve();
+        return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason)));
+      },
+    };
+    const stalled = context.__testHooks.refreshResults();
+    await reading.promise;
+    const queued = context.__testHooks.adjustCard("floor_it", 1);
+    deadline.abort();
+    await Promise.all([stalled, queued]);
+    assert.match(byId.get("toast").textContent, /Could not refresh/);
+    context.AbortSignal = AbortSignal;
+    context.fetch = realFetch;
+
+    // Simulate another client editing the Binder before the tab refresh.
+    const remote = await apiJson(srv.baseUrl, "/api/card", {
+      method: "POST", body: JSON.stringify({ id: "floor_it", count: 19 }),
+    });
+    await context.__testHooks.refreshResults();
+    assert.equal(context.__testHooks.state.counts.floor_it, 19);
+    assert.equal(context.__testHooks.state.collection.sha256, remote.body.collection.sha256);
 
     // Optimize in background, then switch to Champion tab -> UI refreshes to Current
     const worker = makeDeterministicWorker();
@@ -903,6 +965,7 @@ test("evaluateResultsFreshness rejects inconsistent or incomplete modern reports
   };
   assert.equal(
     evaluateResultsFreshness(badNoTrio, {
+      trios: [],
       collectionHash,
       optimizerVersion: OPTIMIZER_VERSION,
       cardsHash,
@@ -910,4 +973,38 @@ test("evaluateResultsFreshness rejects inconsistent or incomplete modern reports
     }).status,
     "stale",
   );
+});
+
+test("a failed bootstrap can retry the seed without reviving deleted reports", (t) => {
+  const dataDir = mkdtempSync(path.join(os.tmpdir(), "seed-retry-"));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const options = { dataDir, bundledDataDir: dataDir, cards: CARDS };
+  const seed = path.join(dataDir, "initial-results.json");
+  writeFileSync(seed, "{");
+  assert.throws(() => createAppServer(options), SyntaxError);
+  assert.equal(existsSync(path.join(dataDir, "collection.json")), false);
+  writeFileSync(seed, '{"collectionHash":"initial-seed"}');
+  const { resultsFile } = createAppServer(options);
+  assert.equal(JSON.parse(readFileSync(resultsFile)).collectionHash, "initial-seed");
+  unlinkSync(resultsFile);
+  createAppServer(options);
+  assert.equal(existsSync(resultsFile), false);
+});
+
+test("CLI exits unsuccessfully after exhausting publication retries", async (t) => {
+  let attempts = 0;
+  const tracker = createServer((req, res) => {
+    if (req.method === "POST") {
+      attempts++;
+      res.writeHead(409).end();
+    } else {
+      res.end(JSON.stringify({ sha256: "a".repeat(64) }));
+    }
+  });
+  await new Promise(resolve => tracker.listen(0, "127.0.0.1", resolve));
+  t.after(() => tracker.close());
+  await assert.rejects(promisify(execFile)(process.execPath, [path.join(APP_ROOT, "sim/auto-optimize.mjs")], {
+    env: { ...process.env, TRACKER_URL: `http://127.0.0.1:${tracker.address().port}`, SIM_MAX_ATTEMPTS: "2", SIM_BOT: "medium" },
+  }), { code: 1, stdout: /discarded stale results/ });
+  assert.equal(attempts, 2);
 });

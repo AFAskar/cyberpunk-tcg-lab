@@ -33,9 +33,12 @@ export function normalizeSimSettings(raw = {}) {
   };
 }
 
+// Named profiles and aliases accepted by fleet-worker.mjs.
+const supportedBots = new Set(["easy", "medium", "hard", "hard-main", "mixed", "fast", "lookahead", "deep", "hard-v1"]);
+
 export function isValidSimSettings(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
-  if (typeof raw.bot !== "string" || !raw.bot.trim()) return false;
+  if (!supportedBots.has(raw.bot)) return false;
   for (const key of ["population", "generations", "gamesPerOpp", "finalGamesPerOpp"]) {
     const v = raw[key];
     if (typeof v !== "number" || !Number.isInteger(v) || v < 1) return false;

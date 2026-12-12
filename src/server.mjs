@@ -293,15 +293,16 @@ export function createAppServer(options = {}) {
   }
 
   // Initialize data files on startup: seed initial-results.json ONLY when bootstrapping a fresh collection
-  const collectionExisted = existsSync(collectionFile);
-  loadCollection();
-  if (!collectionExisted && !existsSync(resultsFile)) {
+  // Write the seed first so a failed seed write leaves bootstrap retryable.
+  if (!existsSync(collectionFile) && !existsSync(resultsFile)) {
     const seedPath = path.join(bundledDataDir, "initial-results.json");
     if (existsSync(seedPath)) {
       const seed = JSON.parse(readFileSync(seedPath, "utf8"));
       atomicWriteJson(resultsFile, seed);
     }
   }
+
+  loadCollection();
 
   let artCache = { fetchedAt: 0, count: 0, urls: {} };
   let artInFlight = null;
@@ -463,10 +464,10 @@ export function createAppServer(options = {}) {
         });
       }
 
-      if (req.method === "GET" && pathname === "/api/results") {
+      if (req.method === "GET" && (pathname === "/api/results" || pathname === "/api/snapshot")) {
         const collection = buildCollectionPayload(loadCollection());
         const results = buildResultsPayload(loadResults(), collection);
-        return sendJson(res, 200, results);
+        return sendJson(res, 200, pathname === "/api/snapshot" ? { collection, results } : results);
       }
 
       if (req.method === "POST" && pathname === "/api/results") {

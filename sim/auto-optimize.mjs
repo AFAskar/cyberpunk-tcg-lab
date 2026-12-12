@@ -10,6 +10,7 @@ import {
   isStoredResultUsableForRun,
   normalizePositiveInt,
   normalizeSimSettings,
+  isValidSimSettings,
 } from "../src/freshness.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -105,6 +106,7 @@ export async function runAutoOptimize(options = {}) {
       finalGamesPerOpp: process.env.SIM_FINAL_GAMES_PER_OPP,
     },
   );
+  if (!isValidSimSettings(simSettings)) throw new Error("Invalid simulation settings or unsupported bot");
   const threads = normalizePositiveInt(
     options.threads ?? process.env.SIM_THREADS,
     Math.max(1, Math.min(4, os.cpus().length)),
@@ -151,17 +153,10 @@ export async function runAutoOptimize(options = {}) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(report),
     });
-    if (res.status === 409) {
-      let body = null;
-      try {
-        body = await res.json();
-      } catch {
-        body = null;
-      }
-      return { conflict: true, body };
-    }
+    void res.body?.cancel().catch(() => {});
+    if (res.status === 409) return { conflict: true };
     if (!res.ok) throw new Error(`Failed to post results: HTTP ${res.status}`);
-    return { conflict: false, body: await res.json() };
+    return { conflict: false };
   }
 
   async function hasCollectionChanged(expectedHash) {
@@ -434,8 +429,11 @@ export async function runAutoOptimize(options = {}) {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const force = process.argv.includes("--force") || process.env.FORCE === "1";
-  runAutoOptimize({ force }).catch((err) => {
+  try {
+    const result = await runAutoOptimize({ force });
+    if (result.action === "aborted") process.exitCode = 1;
+  } catch (err) {
     console.error("[auto-optimize] Error:", err);
-    process.exit(1);
-  });
+    process.exitCode = 1;
+  }
 }
