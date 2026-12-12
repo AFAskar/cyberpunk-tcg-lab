@@ -703,8 +703,7 @@
       tab: "binder",
       inspectId: null,
       artRefreshPromise: null,
-      mutationSeq: 0,
-      appliedSeq: 0,
+
     };
 
     const COLORS = ["All", "Blue", "Yellow", "Green", "Red"];
@@ -853,27 +852,39 @@
       }
     }
 
-    async function refreshResults() {
-      const seq = state.mutationSeq;
-      try {
-        const res = await fetch("/api/results");
-        if (!res.ok) return null;
-        const data = await res.json();
-        if (seq === state.mutationSeq) {
-          state.results = data;
-          renderResults();
-        }
-        return data;
-      } catch {
-        return null;
-      }
+    // Apply requests in user order so an older refresh cannot replace a newer edit.
+    let pending = Promise.resolve();
+    function inOrder(operation) {
+      const result = pending.then(operation);
+      pending = result.catch(() => {});
+      return result;
     }
 
-    async function adjustCard(id, delta) {
+    function refreshResults() {
+      return inOrder(async () => {
+        const res = await fetch("/api/results");
+        if (res.ok) {
+          state.results = await res.json();
+          renderResults();
+        }
+      });
+    }
+
+    function applyCollection(data) {
+      state.collection = data.collection;
+      state.counts = { ...data.collection.counts };
+      state.results = data.results;
+      renderResults();
+    }
+
+    function adjustCard(id, delta) {
+      return inOrder(() => updateCard(id, delta));
+    }
+
+    async function updateCard(id, delta) {
       const prev = state.counts[id] || 0;
       const next = Math.max(0, Math.min(99, prev + delta));
       if (next === prev) return;
-      const seq = ++state.mutationSeq;
       state.counts[id] = next;
       if (state.owned !== "All") renderCards();
       else updateCardElement(id);
@@ -885,26 +896,15 @@
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || "Update failed");
-        if (seq < state.appliedSeq) return;
-        state.appliedSeq = seq;
-        state.collection = data.collection;
-        state.counts = { ...data.collection.counts };
-        if (data.results) {
-          state.results = data.results;
-          renderResults();
-        } else {
-          await refreshResults();
-        }
+        applyCollection(data);
         if (state.owned !== "All") renderCards();
         else {
           updateCardElement(id);
           updateStats(document.querySelectorAll("#card-grid .binder-card").length);
         }
       } catch (err) {
-        if (seq >= state.appliedSeq) {
-          state.counts[id] = prev;
-          renderCards();
-        }
+        state.counts[id] = prev;
+        renderCards();
         showToast("Error: " + err.message);
       }
     }
@@ -1214,7 +1214,7 @@
       document.getElementById("view-binder").classList.toggle("active", tab === "binder");
       document.getElementById("view-champion").classList.toggle("active", tab === "champion");
       if (tab === "champion") {
-        refreshResults();
+        return refreshResults();
       }
     }
 
@@ -1274,9 +1274,12 @@
       bulkDialog.showModal();
     };
     document.getElementById("btn-bulk-cancel").onclick = () => bulkDialog.close();
-    document.getElementById("btn-bulk-submit").onclick = async () => {
+    document.getElementById("btn-bulk-submit").onclick = () => {
       const text = document.getElementById("bulk-text").value;
-      const seq = ++state.mutationSeq;
+      return inOrder(() => submitBulk(text));
+    };
+
+    async function submitBulk(text) {
       try {
         const res = await fetch("/api/bulk-add", {
           method: "POST",
@@ -1288,18 +1291,8 @@
           document.getElementById("bulk-feedback").textContent = "Error: " + (data.error || "Failed");
           return;
         }
-        if (seq >= state.appliedSeq) {
-          state.appliedSeq = seq;
-          state.collection = data.collection;
-          state.counts = { ...data.collection.counts };
-          if (data.results) {
-            state.results = data.results;
-            renderResults();
-          } else {
-            await refreshResults();
-          }
-          renderCards();
-        }
+        applyCollection(data);
+        renderCards();
         const msg = `Added ${data.addedCount} cards (${data.matched.length} lines matched, ${data.unmatched.length} unmatched).`;
         document.getElementById("bulk-feedback").textContent =
           data.unmatched.length ? `${msg} Unmatched: ${data.unmatched.join(", ")}` : msg;

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  OPTIMIZER_VERSION,
+  OPTIMIZER_VERSION, getViableTrios, formatDecklist,
   computeOptimizationFingerprint,
   hashJsonData,
   isStoredResultUsableForRun,
@@ -27,37 +27,6 @@ function mulberry32(seed) {
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
-}
-
-export function getViableTrios(collectionLegends, collectionMain, cardById) {
-  const legendIds = Object.keys(collectionLegends || {})
-    .filter((id) => collectionLegends[id] > 0 && cardById.has(id))
-    .sort();
-  const trios = [];
-  for (let i = 0; i < legendIds.length; i++) {
-    for (let j = i + 1; j < legendIds.length; j++) {
-      for (let k = j + 1; k < legendIds.length; k++) {
-        const legends = [legendIds[i], legendIds[j], legendIds[k]];
-        const colors = new Set(legends.map((id) => cardById.get(id).color));
-        const pool = {};
-        let total = 0;
-        for (const [cardId, qty] of Object.entries(collectionMain || {})) {
-          const card = cardById.get(cardId);
-          if (!card || qty <= 0) continue;
-          if (colors.has(card.color)) {
-            const capped = Math.min(3, qty);
-            pool[cardId] = capped;
-            total += capped;
-          }
-        }
-        if (total >= 40) {
-          const trioName = legends.map((id) => cardById.get(id).name.split(" ")[0]).join("+");
-          trios.push({ id: trioName, legends, pool, total });
-        }
-      }
-    }
-  }
-  return trios;
 }
 
 function expandPool(pool) {
@@ -118,29 +87,6 @@ function defaultRunWorker({ decks, gamesPerOpp, baseSeed, bot, threads, opponent
     maxBuffer: 32 * 1024 * 1024,
   });
   return JSON.parse(stdout);
-}
-
-export function formatDecklist(title, legends, main, cardById) {
-  const counts = {};
-  for (const id of main) counts[id] = (counts[id] || 0) + 1;
-  const groups = { Unit: [], Gear: [], Program: [] };
-  for (const [id, qty] of Object.entries(counts)) {
-    const card = cardById.get(id);
-    if (card && groups[card.type]) {
-      groups[card.type].push({ qty, name: card.displayName, cost: card.cost ?? 99 });
-    }
-  }
-  for (const list of Object.values(groups)) {
-    list.sort((a, b) => a.cost - b.cost || a.name.localeCompare(b.name));
-  }
-  const lines = [`# ${title}`, "", `// Legends (${legends.length})`];
-  for (const id of legends) lines.push(`1 ${cardById.get(id)?.displayName || id}`);
-  for (const [type, list] of Object.entries(groups)) {
-    const sum = list.reduce((a, b) => a + b.qty, 0);
-    lines.push("", `// ${type}s (${sum})`);
-    for (const item of list) lines.push(`${item.qty} ${item.name}`);
-  }
-  return lines.join("\n");
 }
 
 export async function runAutoOptimize(options = {}) {
@@ -252,7 +198,7 @@ export async function runAutoOptimize(options = {}) {
       optimizerVersion,
       cardsHash,
       opponentsHash,
-      hasViableTrios: trios.length > 0,
+      trios, cardById,
     });
 
     if (!force && usable) {
@@ -442,6 +388,7 @@ export async function runAutoOptimize(options = {}) {
         mediumWinRate: champ.mediumWinRate,
         bot: simSettings.bot,
         legends: champ.legends,
+        main: champ.main,
         decklistText: formatDecklist(title, champ.legends, champ.main, cardById),
       },
       topDecks: ranked.slice(0, 5).map((d, idx) => ({

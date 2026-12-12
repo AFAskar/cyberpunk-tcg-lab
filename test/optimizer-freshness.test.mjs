@@ -39,6 +39,16 @@ const TINY_SIM_SETTINGS = {
   finalGamesPerOpp: 2,
 };
 
+function optimize(server, workerFn, options = {}) {
+  return runAutoOptimize({
+    trackerUrl: server.baseUrl,
+    simSettings: TINY_SIM_SETTINGS,
+    workerFn,
+    logger: QUIET_LOGGER,
+    ...options,
+  });
+}
+
 function makeDeterministicWorker(onCall = null) {
   let calls = 0;
   async function workerFn(req) {
@@ -179,13 +189,7 @@ test("legacy seed report is preserved with clear legacy status, ignores last-sim
     writeFileSync(legacyHashFile, `${col.sha256}\n`, "utf8");
 
     const worker = makeDeterministicWorker();
-    const run1 = await runAutoOptimize({
-      trackerUrl: srv.baseUrl,
-      simSettings: TINY_SIM_SETTINGS,
-      threads: 1,
-      workerFn: worker,
-      logger: QUIET_LOGGER,
-    });
+    const run1 = await optimize(srv, worker, { threads: 1 });
     assert.equal(run1.action, "updated");
     assert.equal(run1.status, "ok");
     assert.ok(worker.getCalls() > 0);
@@ -197,42 +201,34 @@ test("legacy seed report is preserved with clear legacy status, ignores last-sim
     assert.equal(afterRun1.fingerprint, run1.fingerprint);
     assert.ok(afterRun1.champion?.decklistText);
 
+    const badDeck = structuredClone(afterRun1);
+    badDeck.champion.main.fill(badDeck.champion.main[0]);
+    writeFileSync(srv.resultsFile, JSON.stringify(badDeck));
+    assert.equal((await apiJson(srv.baseUrl, "/api/results")).body.status, "stale");
+
+    const invalid = structuredClone(afterRun1);
+    invalid.champion.legends = [null, null, null];
+    invalid.champion.decklistText = "garbage";
+    writeFileSync(srv.resultsFile, JSON.stringify(invalid));
+    assert.equal((await apiJson(srv.baseUrl, "/api/results")).body.status, "stale");
+    assert.equal((await optimize(srv, worker)).action, "updated");
+
     // Second run with same inputs (even with different threads) skips
     worker.resetCalls();
-    const run2 = await runAutoOptimize({
-      trackerUrl: srv.baseUrl,
-      simSettings: TINY_SIM_SETTINGS,
-      threads: 4,
-      workerFn: worker,
-      logger: QUIET_LOGGER,
-    });
+    const run2 = await optimize(srv, worker, { threads: 4 });
     assert.equal(run2.action, "skipped");
     assert.equal(run2.status, "ok");
     assert.equal(worker.getCalls(), 0);
 
     // FORCE recomputes even when stored result is current and matches fingerprint
-    const runForced = await runAutoOptimize({
-      trackerUrl: srv.baseUrl,
-      force: true,
-      simSettings: TINY_SIM_SETTINGS,
-      threads: 1,
-      workerFn: worker,
-      logger: QUIET_LOGGER,
-    });
+    const runForced = await optimize(srv, worker, { force: true, threads: 1 });
     assert.equal(runForced.action, "updated");
     assert.equal(runForced.status, "ok");
     assert.ok(worker.getCalls() > 0);
 
     // Ensure optimizer did not create a new last-sim-hash.txt when deleted
     unlinkSync(legacyHashFile);
-    await runAutoOptimize({
-      trackerUrl: srv.baseUrl,
-      force: true,
-      simSettings: TINY_SIM_SETTINGS,
-      threads: 1,
-      workerFn: worker,
-      logger: QUIET_LOGGER,
-    });
+    await optimize(srv, worker, { force: true, threads: 1 });
     assert.equal(existsSync(legacyHashFile), false);
   } finally {
     await srv.close();
@@ -245,12 +241,7 @@ test("missing results, corrupt results, and sim settings changes must recompute"
     const worker = makeDeterministicWorker();
 
     // First produce a fresh result
-    const initialRun = await runAutoOptimize({
-      trackerUrl: srv.baseUrl,
-      simSettings: TINY_SIM_SETTINGS,
-      workerFn: worker,
-      logger: QUIET_LOGGER,
-    });
+    const initialRun = await optimize(srv, worker);
     assert.equal(initialRun.action, "updated");
 
     // 1. Delete latest-results.json -> must NOT resurrect initial-results.json, must return missing & recompute
@@ -262,12 +253,7 @@ test("missing results, corrupt results, and sim settings changes must recompute"
     assert.equal(missingRes.champion, null);
 
     worker.resetCalls();
-    const recomputeMissing = await runAutoOptimize({
-      trackerUrl: srv.baseUrl,
-      simSettings: TINY_SIM_SETTINGS,
-      workerFn: worker,
-      logger: QUIET_LOGGER,
-    });
+    const recomputeMissing = await optimize(srv, worker);
     assert.equal(recomputeMissing.action, "updated");
     assert.ok(worker.getCalls() > 0);
 
@@ -279,12 +265,7 @@ test("missing results, corrupt results, and sim settings changes must recompute"
     assert.equal(corruptResp.body.champion, null);
 
     worker.resetCalls();
-    const recomputeCorrupt = await runAutoOptimize({
-      trackerUrl: srv.baseUrl,
-      simSettings: TINY_SIM_SETTINGS,
-      workerFn: worker,
-      logger: QUIET_LOGGER,
-    });
+    const recomputeCorrupt = await optimize(srv, worker);
     assert.equal(recomputeCorrupt.action, "updated");
     assert.ok(worker.getCalls() > 0);
 
@@ -298,23 +279,13 @@ test("missing results, corrupt results, and sim settings changes must recompute"
     ]) {
       const nextSettings = { ...TINY_SIM_SETTINGS, [key]: nextVal };
       worker.resetCalls();
-      const runChanged = await runAutoOptimize({
-        trackerUrl: srv.baseUrl,
-        simSettings: nextSettings,
-        workerFn: worker,
-        logger: QUIET_LOGGER,
-      });
+      const runChanged = await optimize(srv, worker, { simSettings: nextSettings });
       assert.equal(runChanged.action, "updated", `Changing ${key} should recompute`);
       assert.ok(worker.getCalls() > 0);
 
       // Re-running with the same changed settings should now skip
       worker.resetCalls();
-      const runSame = await runAutoOptimize({
-        trackerUrl: srv.baseUrl,
-        simSettings: nextSettings,
-        workerFn: worker,
-        logger: QUIET_LOGGER,
-      });
+      const runSame = await optimize(srv, worker, { simSettings: nextSettings });
       assert.equal(runSame.action, "skipped", `Repeating unchanged ${key} should skip`);
       assert.equal(worker.getCalls(), 0);
     }
@@ -331,13 +302,7 @@ test("version, cards, or opponents changes invalidate stored results as stale an
     // Run server v2 and produce a current report
     const srv1 = await startTempServer({ dataDir, optimizerVersion: "2" });
     try {
-      const r1 = await runAutoOptimize({
-        trackerUrl: srv1.baseUrl,
-        simSettings: TINY_SIM_SETTINGS,
-        optimizerVersion: "2",
-        workerFn: worker,
-        logger: QUIET_LOGGER,
-      });
+      const r1 = await optimize(srv1, worker, { optimizerVersion: "2" });
       assert.equal(r1.action, "updated");
     } finally {
       await srv1.close();
@@ -352,29 +317,16 @@ test("version, cards, or opponents changes invalidate stored results as stale an
       assert.equal(resBefore.champion, null);
 
       worker.resetCalls();
-      const r2 = await runAutoOptimize({
-        trackerUrl: srv2.baseUrl,
-        simSettings: TINY_SIM_SETTINGS,
-        optimizerVersion: "3",
-        workerFn: worker,
-        logger: QUIET_LOGGER,
-      });
+      const r2 = await optimize(srv2, worker, { optimizerVersion: "3" });
       assert.equal(r2.action, "updated");
       assert.ok(worker.getCalls() > 0);
 
       // Now run optimizer with modified opponents -> must recompute even though server has v3
       const modifiedOpponents = OPPONENTS.slice(0, Math.max(1, OPPONENTS.length - 1));
       worker.resetCalls();
-      const r3 = await runAutoOptimize({
-        trackerUrl: srv2.baseUrl,
-        simSettings: TINY_SIM_SETTINGS,
-        optimizerVersion: "3",
-        opponents: modifiedOpponents,
-        workerFn: worker,
-        logger: QUIET_LOGGER,
-      });
-      assert.equal(r3.action, "updated");
+      await assert.rejects(optimize(srv2, worker, { optimizerVersion: "3", opponents: modifiedOpponents }), /HTTP 422/);
       assert.ok(worker.getCalls() > 0);
+      assert.equal((await apiJson(srv2.baseUrl, "/api/results")).body.fingerprint, r2.fingerprint);
     } finally {
       await srv2.close();
     }
@@ -400,12 +352,7 @@ test("stale results and no-viable-trio do not show outdated champion as current;
     const worker = makeDeterministicWorker();
 
     // Establish a current champion
-    const first = await runAutoOptimize({
-      trackerUrl: srv.baseUrl,
-      simSettings: TINY_SIM_SETTINGS,
-      workerFn: worker,
-      logger: QUIET_LOGGER,
-    });
+    const first = await optimize(srv, worker);
     assert.equal(first.action, "updated");
     assert.equal(first.status, "ok");
 
@@ -444,12 +391,7 @@ test("stale results and no-viable-trio do not show outdated champion as current;
 
     // Run optimizer -> records explicit no_viable_trio replacing old champion
     worker.resetCalls();
-    const noTrioRun = await runAutoOptimize({
-      trackerUrl: srv.baseUrl,
-      simSettings: TINY_SIM_SETTINGS,
-      workerFn: worker,
-      logger: QUIET_LOGGER,
-    });
+    const noTrioRun = await optimize(srv, worker);
     assert.equal(noTrioRun.action, "updated");
     assert.equal(noTrioRun.status, "no_viable_trio");
     assert.equal(worker.getCalls(), 0);
@@ -462,12 +404,7 @@ test("stale results and no-viable-trio do not show outdated champion as current;
     assert.deepEqual(noTrioStored.topDecks, []);
 
     // Running optimizer again with same non-viable collection skips
-    const noTrioRepeat = await runAutoOptimize({
-      trackerUrl: srv.baseUrl,
-      simSettings: TINY_SIM_SETTINGS,
-      workerFn: worker,
-      logger: QUIET_LOGGER,
-    });
+    const noTrioRepeat = await optimize(srv, worker);
     assert.equal(noTrioRepeat.action, "skipped");
     assert.equal(noTrioRepeat.status, "no_viable_trio");
 
@@ -482,12 +419,7 @@ test("stale results and no-viable-trio do not show outdated champion as current;
     assert.equal(bulkResp.body.results.freshness.status, "stale");
     assert.equal(bulkResp.body.results.champion, null);
 
-    const recovered = await runAutoOptimize({
-      trackerUrl: srv.baseUrl,
-      simSettings: TINY_SIM_SETTINGS,
-      workerFn: worker,
-      logger: QUIET_LOGGER,
-    });
+    const recovered = await optimize(srv, worker);
     assert.equal(recovered.action, "updated");
     assert.equal(recovered.status, "ok");
     assert.ok(recovered.report.champion?.decklistText);
@@ -579,12 +511,7 @@ test("handles collection changes during optimization (mid-evolution, mid-final, 
       }
     });
 
-    const race1 = await runAutoOptimize({
-      trackerUrl: srv.baseUrl,
-      simSettings: TINY_SIM_SETTINGS,
-      workerFn: evolveRaceWorker,
-      logger: QUIET_LOGGER,
-    });
+    const race1 = await optimize(srv, evolveRaceWorker);
     const colAfterRace1 = (await apiJson(srv.baseUrl, "/api/collection")).body;
     assert.equal(race1.action, "updated");
     assert.equal(race1.attempts, 2);
@@ -607,13 +534,7 @@ test("handles collection changes during optimization (mid-evolution, mid-final, 
       }
     });
 
-    const race2 = await runAutoOptimize({
-      trackerUrl: srv.baseUrl,
-      force: true,
-      simSettings: TINY_SIM_SETTINGS,
-      workerFn: finalRaceWorker,
-      logger: QUIET_LOGGER,
-    });
+    const race2 = await optimize(srv, finalRaceWorker, { force: true });
     const colAfterRace2 = (await apiJson(srv.baseUrl, "/api/collection")).body;
     assert.equal(race2.action, "updated");
     assert.equal(race2.attempts, 2);
@@ -630,14 +551,7 @@ test("handles collection changes during optimization (mid-evolution, mid-final, 
       }
     });
 
-    const aborted = await runAutoOptimize({
-      trackerUrl: srv.baseUrl,
-      force: true,
-      maxAttempts: 2,
-      simSettings: TINY_SIM_SETTINGS,
-      workerFn: alwaysMutatingWorker,
-      logger: QUIET_LOGGER,
-    });
+    const aborted = await optimize(srv, alwaysMutatingWorker, { force: true, maxAttempts: 2 });
     assert.equal(aborted.action, "aborted");
     assert.equal(aborted.reason, "collection_changed");
     assert.equal(aborted.attempts, 2);
@@ -860,21 +774,40 @@ test("UI script updates champion view immediately on card and bulk mutations and
       },
     };
 
-    vm.runInNewContext(
-      `${inlineScript}\n;globalThis.__testHooks = { state, adjustCard, setTab, refreshResults };`,
+    await vm.runInNewContext(
+      inlineScript.replace("    init();", "globalThis.__testHooks = { state, adjustCard, setTab, refreshResults }; init();"),
       context,
     );
-
-    // Wait for init() async fetches to settle
-    await new Promise((r) => setTimeout(r, 40));
 
     // Initial state: legacy seed report clearly badged as Legacy Report
     assert.equal(byId.get("results-status").textContent, "Legacy Report");
     assert.ok(byId.get("champion-visual").children.length > 0);
     assert.equal(byId.get("btn-copy-deck").disabled, false);
 
-    // Card mutation via adjustCard -> UI immediately marks Stale & hides outdated champion
-    await context.__testHooks.adjustCard("floor_it", 1);
+    // Hold an edit open while a bulk write and Champion refresh are requested.
+    const realFetch = context.fetch;
+    const started = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const calls = [];
+    context.fetch = async (url, init) => {
+      calls.push(url);
+      if (url === "/api/card") {
+        started.resolve();
+        await resume.promise;
+      }
+      return realFetch(url, init);
+    };
+    const edit = context.__testHooks.adjustCard("floor_it", 1);
+    await started.promise;
+    byId.get("bulk-text").value = "1 Delamain Cab";
+    const bulk = byId.get("btn-bulk-submit").onclick();
+    const refresh = context.__testHooks.refreshResults();
+    await Promise.resolve();
+    assert.deepEqual(calls, ["/api/card"]);
+    resume.resolve();
+    await Promise.all([edit, bulk, refresh]);
+    assert.deepEqual(calls, ["/api/card", "/api/bulk-add", "/api/results"]);
+    context.fetch = realFetch;
     assert.equal(byId.get("results-status").textContent, "Stale");
     assert.equal(byId.get("champion-visual").children.length, 0);
     assert.equal(byId.get("results-decklist").textContent, "");
@@ -882,14 +815,8 @@ test("UI script updates champion view immediately on card and bulk mutations and
 
     // Optimize in background, then switch to Champion tab -> UI refreshes to Current
     const worker = makeDeterministicWorker();
-    await runAutoOptimize({
-      trackerUrl: srv.baseUrl,
-      simSettings: TINY_SIM_SETTINGS,
-      workerFn: worker,
-      logger: QUIET_LOGGER,
-    });
-    context.__testHooks.setTab("champion");
-    await new Promise((r) => setTimeout(r, 40));
+    await optimize(srv, worker);
+    await context.__testHooks.setTab("champion");
     assert.equal(byId.get("results-status").textContent, "Current");
     assert.ok(byId.get("champion-visual").children.length > 0);
     assert.equal(byId.get("btn-copy-deck").disabled, false);
@@ -910,12 +837,7 @@ test("UI script updates champion view immediately on card and bulk mutations and
         body: JSON.stringify({ id, count: 0 }),
       });
     }
-    await runAutoOptimize({
-      trackerUrl: srv.baseUrl,
-      simSettings: TINY_SIM_SETTINGS,
-      workerFn: worker,
-      logger: QUIET_LOGGER,
-    });
+    await optimize(srv, worker);
     await context.__testHooks.refreshResults();
     assert.equal(byId.get("results-status").textContent, "No Viable Trio");
     assert.equal(byId.get("champion-visual").children.length, 0);
@@ -964,7 +886,6 @@ test("evaluateResultsFreshness rejects inconsistent or incomplete modern reports
       optimizerVersion: OPTIMIZER_VERSION,
       cardsHash,
       opponentsHash,
-      hasViableTrios: true,
     }),
     false,
   );

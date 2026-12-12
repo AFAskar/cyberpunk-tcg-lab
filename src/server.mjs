@@ -11,7 +11,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   OPTIMIZER_VERSION,
-  evaluateResultsFreshness,
+  evaluateResultsFreshness, getViableTrios,
   hashJsonData,
 } from "./freshness.mjs";
 
@@ -227,6 +227,8 @@ export function createAppServer(options = {}) {
   function buildResultsPayload(stored, collection) {
     const freshness = evaluateResultsFreshness(stored, {
       collectionHash: collection.sha256,
+      cardById,
+      trios: getViableTrios(collection.collectionLegends, collection.collectionMain, cardById),
       initialCollectionHash,
       optimizerVersion,
       cardsHash,
@@ -489,11 +491,15 @@ export function createAppServer(options = {}) {
           ...rest,
           receivedAt: new Date().toISOString(),
         };
+        const results = buildResultsPayload(stored, currentCollection);
+        if (!results.freshness.isCurrent) {
+          return sendJson(res, 422, { error: "Invalid or incompatible optimization result" });
+        }
         atomicWriteJson(resultsFile, stored);
         return sendJson(res, 200, {
           ok: true,
           receivedAt: stored.receivedAt,
-          results: buildResultsPayload(stored, currentCollection),
+          results,
         });
       }
 
