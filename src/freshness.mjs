@@ -78,13 +78,7 @@ export function computeOptimizationFingerprint({
   return hashJsonData({
     optimizerVersion: String(optimizerVersion),
     collectionHash: String(collectionHash || ""),
-    simSettings: {
-      bot: settings.bot,
-      population: settings.population,
-      generations: settings.generations,
-      gamesPerOpp: settings.gamesPerOpp,
-      finalGamesPerOpp: settings.finalGamesPerOpp,
-    },
+    simSettings: settings,
     cardsHash: String(cardsHash || ""),
     opponentsHash: String(opponentsHash || ""),
   });
@@ -122,207 +116,44 @@ export function evaluateResultsFreshness(stored, context) {
     opponentsHash,
   } = context;
 
-  if (isMissingReport(stored)) {
+  const reportCollectionHash = stored?.collectionHash ?? null;
+  const isLegacy = !stored?.fingerprint;
+  function result(status, reason) {
     return {
-      status: "missing",
-      isCurrent: false,
-      isStale: false,
-      isLegacy: false,
-      reason: "No optimization results stored yet.",
-      currentCollectionHash: collectionHash,
-      reportCollectionHash: null,
+      status, reason, currentCollectionHash: collectionHash, reportCollectionHash,
+      isCurrent: status === "current" || status === "no_viable_trio",
+      isStale: status === "stale",
+      isLegacy: isLegacy && status !== "missing",
     };
   }
 
-  const reportCollectionHash =
-    typeof stored.collectionHash === "string" ? stored.collectionHash : null;
-
-  // Legacy report (pre-fingerprint format, e.g. initial-results.json or older auto-optimize output)
-  if (typeof stored.fingerprint !== "string" || !stored.fingerprint) {
-    if (!isValidChampion(stored.champion)) {
-      return {
-        status: "stale",
-        isCurrent: false,
-        isStale: true,
-        isLegacy: true,
-        reason: "Stored legacy report is incomplete or unusable.",
-        currentCollectionHash: collectionHash,
-        reportCollectionHash,
-      };
-    }
-
-    const isInitialSeed = reportCollectionHash === "initial-seed";
-    const matchesCollection = isInitialSeed
-      ? Boolean(initialCollectionHash && collectionHash === initialCollectionHash)
-      : Boolean(reportCollectionHash && reportCollectionHash === collectionHash);
-
-    if (!matchesCollection) {
-      return {
-        status: "stale",
-        isCurrent: false,
-        isStale: true,
-        isLegacy: true,
-        reason: isInitialSeed
-          ? "Collection has changed since the bundled legacy seed report."
-          : "Collection has changed since this legacy report was generated.",
-        currentCollectionHash: collectionHash,
-        reportCollectionHash,
-      };
-    }
-
-    return {
-      status: "legacy",
-      isCurrent: false,
-      isStale: false,
-      isLegacy: true,
-      reason: isInitialSeed
-        ? "Legacy bundled seed report (not yet verified by the current optimizer)."
-        : "Legacy optimization report without freshness fingerprint (recompute recommended).",
-      currentCollectionHash: collectionHash,
-      reportCollectionHash,
-    };
+  if (isMissingReport(stored)) return result("missing", "No optimization results stored yet.");
+  const seed = isLegacy && reportCollectionHash === "initial-seed";
+  if ((seed ? initialCollectionHash : reportCollectionHash) !== collectionHash) {
+    return result("stale", "Collection has changed since this optimization ran.");
   }
-
-  // Modern fingerprinted report
-  if (reportCollectionHash !== collectionHash) {
-    return {
-      status: "stale",
-      isCurrent: false,
-      isStale: true,
-      isLegacy: false,
-      reason: "Collection has changed since this optimization ran.",
-      currentCollectionHash: collectionHash,
-      reportCollectionHash,
-    };
+  if (isLegacy) {
+    return isValidChampion(stored.champion)
+      ? result("legacy", "Legacy result awaiting verification by the current optimizer.")
+      : result("stale", "Stored legacy report is incomplete.");
   }
-
-  if (
-    String(stored.optimizerVersion || "") !== String(optimizerVersion) ||
-    stored.cardsHash !== cardsHash ||
-    stored.opponentsHash !== opponentsHash
-  ) {
-    return {
-      status: "stale",
-      isCurrent: false,
-      isStale: true,
-      isLegacy: false,
-      reason: "Card catalog, opponents, or optimizer version changed since this optimization ran.",
-      currentCollectionHash: collectionHash,
-      reportCollectionHash,
-    };
+  if (stored.optimizerVersion !== optimizerVersion || stored.cardsHash !== cardsHash ||
+      stored.opponentsHash !== opponentsHash || !isValidSimSettings(stored.simSettings) ||
+      stored.fingerprint !== computeOptimizationFingerprint({...context, simSettings: stored.simSettings})) {
+    return result("stale", "Stored result no longer matches the optimizer inputs.");
   }
-
-  if (!isValidSimSettings(stored.simSettings)) {
-    return {
-      status: "stale",
-      isCurrent: false,
-      isStale: true,
-      isLegacy: false,
-      reason: "Stored simulation settings are missing or invalid.",
-      currentCollectionHash: collectionHash,
-      reportCollectionHash,
-    };
+  if (stored.status === "no_viable_trio" && stored.champion == null) {
+    return result("no_viable_trio", "No viable Legend trio with at least 40 matching main-deck cards.");
   }
-
-  const expectedFingerprint = computeOptimizationFingerprint({
-    optimizerVersion,
-    collectionHash,
-    simSettings: stored.simSettings,
-    cardsHash,
-    opponentsHash,
-  });
-
-  if (stored.fingerprint !== expectedFingerprint) {
-    return {
-      status: "stale",
-      isCurrent: false,
-      isStale: true,
-      isLegacy: false,
-      reason: "Stored optimization fingerprint does not match current inputs.",
-      currentCollectionHash: collectionHash,
-      reportCollectionHash,
-    };
-  }
-
-  if (stored.status === "no_viable_trio") {
-    if (stored.champion != null) {
-      return {
-        status: "stale",
-        isCurrent: false,
-        isStale: true,
-        isLegacy: false,
-        reason: "Stored no-viable-trio report unexpectedly contains a champion.",
-        currentCollectionHash: collectionHash,
-        reportCollectionHash,
-      };
-    }
-    return {
-      status: "no_viable_trio",
-      isCurrent: true,
-      isStale: false,
-      isLegacy: false,
-      reason: "Current collection has no viable Legend trio with at least 40 matching main-deck cards.",
-      currentCollectionHash: collectionHash,
-      reportCollectionHash,
-    };
-  }
-
   if (stored.status === "ok" && isValidChampion(stored.champion)) {
-    return {
-      status: "current",
-      isCurrent: true,
-      isStale: false,
-      isLegacy: false,
-      reason: "Up to date with current collection.",
-      currentCollectionHash: collectionHash,
-      reportCollectionHash,
-    };
+    return result("current", "Up to date with current collection.");
   }
-
-  return {
-    status: "stale",
-    isCurrent: false,
-    isStale: true,
-    isLegacy: false,
-    reason: "Stored optimization report is incomplete or unusable.",
-    currentCollectionHash: collectionHash,
-    reportCollectionHash,
-  };
+  return result("stale", "Stored optimization report is incomplete.");
 }
 
-export function isStoredResultUsableForRun(stored, runContext) {
-  const {
-    collectionHash,
-    simSettings,
-    optimizerVersion = OPTIMIZER_VERSION,
-    cardsHash,
-    opponentsHash,
-    hasViableTrios,
-  } = runContext;
-
-  const freshness = evaluateResultsFreshness(stored, {
-    collectionHash,
-    optimizerVersion,
-    cardsHash,
-    opponentsHash,
-  });
-
-  if (!freshness.isCurrent) return false;
-
-  const targetFingerprint = computeOptimizationFingerprint({
-    optimizerVersion,
-    collectionHash,
-    simSettings,
-    cardsHash,
-    opponentsHash,
-  });
-
-  if (stored.fingerprint !== targetFingerprint) return false;
-
-  if (typeof hasViableTrios === "boolean") {
-    if (hasViableTrios && freshness.status !== "current") return false;
-    if (!hasViableTrios && freshness.status !== "no_viable_trio") return false;
-  }
-
-  return true;
+export function isStoredResultUsableForRun(stored, context) {
+  const freshness = evaluateResultsFreshness(stored, context);
+  if (!freshness.isCurrent || stored.fingerprint !== computeOptimizationFingerprint(context)) return false;
+  return context.hasViableTrios === undefined ||
+    context.hasViableTrios === (freshness.status === "current");
 }

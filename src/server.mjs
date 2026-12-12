@@ -233,50 +233,15 @@ export function createAppServer(options = {}) {
       opponentsHash,
     });
 
-    if (freshness.status === "missing") {
-      return {
-        empty: true,
-        status: "missing",
-        champion: null,
-        topDecks: [],
-        freshness,
-      };
+    const status = freshness.status === "current" ? "ok" : freshness.status;
+    const payload = { ...stored, status, freshness };
+    if (status === "missing") payload.empty = true;
+    if (status === "stale") payload.staleChampionName = stored?.champion?.name || null;
+    if (status !== "ok" && status !== "legacy") {
+      payload.champion = null;
+      payload.topDecks = [];
     }
-
-    if (freshness.status === "stale") {
-      return {
-        ...stored,
-        status: "stale",
-        champion: null,
-        topDecks: [],
-        staleChampionName: stored?.champion?.name || null,
-        freshness,
-      };
-    }
-
-    if (freshness.status === "no_viable_trio") {
-      return {
-        ...stored,
-        status: "no_viable_trio",
-        champion: null,
-        topDecks: [],
-        freshness,
-      };
-    }
-
-    if (freshness.status === "legacy") {
-      return {
-        ...stored,
-        status: "legacy",
-        freshness,
-      };
-    }
-
-    return {
-      ...stored,
-      status: "ok",
-      freshness,
-    };
+    return payload;
   }
 
   function resolveCardByName(rawName) {
@@ -508,11 +473,10 @@ export function createAppServer(options = {}) {
           return sendJson(res, 400, { error: "Invalid results payload" });
         }
         const currentCollection = buildCollectionPayload(loadCollection());
-        if (
-          typeof body.collectionHash === "string" &&
-          body.collectionHash.length > 0 &&
-          body.collectionHash !== currentCollection.sha256
-        ) {
+        if (!body.collectionHash || typeof body.collectionHash !== "string") {
+          return sendJson(res, 400, { error: "Missing collection hash" });
+        }
+        if (body.collectionHash !== currentCollection.sha256) {
           return sendJson(res, 409, {
             error: "Collection changed during optimization",
             code: "COLLECTION_CHANGED",
