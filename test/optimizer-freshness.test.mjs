@@ -13,27 +13,28 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 
 import {
   OPTIMIZER_VERSION,
+  buildTrioPool,
   computeOptimizationFingerprint,
   evaluateResultsFreshness,
+  getViableTrios,
+  hasViableTrio,
   hashJsonData,
-  isStoredResultUsableForRun,
 } from "../src/freshness.mjs";
 import { createAppServer } from "../src/server.mjs";
 import { runAutoOptimize } from "../sim/auto-optimize.mjs";
+import { createSyncController, describeResultsView } from "../public/ui-sync.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, "..");
 const CARDS = JSON.parse(readFileSync(path.join(APP_ROOT, "data/cards.json"), "utf8"));
 const OPPONENTS = JSON.parse(readFileSync(path.join(APP_ROOT, "sim/opponents-11.json"), "utf8"));
-const INDEX_HTML = readFileSync(path.join(APP_ROOT, "public/index.html"), "utf8");
+const CARD_BY_ID = new Map(CARDS.map((c) => [c.id, c]));
 
 const QUIET_LOGGER = { log() {}, error() {} };
-
 const TINY_SIM_SETTINGS = {
   bot: "medium",
   population: 4,
@@ -60,17 +61,14 @@ function makeDeterministicWorker(onCall = null) {
     for (const deck of req.decks) {
       assert.ok(Array.isArray(deck.sideboard), "Each worker deck must include a sideboard array");
     }
-    if (onCall) {
-      await onCall(req, calls);
-    }
+    if (onCall) await onCall(req, calls);
     const results = req.decks.map((deck, idx) => {
       const games = req.gamesPerOpp * req.opponents.length;
       const wins = Math.max(0, Math.min(games, games - (idx % Math.max(1, games))));
-      const losses = games - wins;
       return {
         name: deck.name,
         wins,
-        losses,
+        losses: games - wins,
         draws: 0,
         games,
         winRate: games > 0 ? Number((wins / games).toFixed(4)) : 0,
@@ -85,32 +83,31 @@ function makeDeterministicWorker(onCall = null) {
   return workerFn;
 }
 
-async function startTempServer(options = {}) {
+async function startTempServer(t, options = {}) {
   const dataDir = options.dataDir || mkdtempSync(path.join(os.tmpdir(), "cp-tcg-test-"));
   const ownTempDir = !options.dataDir;
   const app = createAppServer({ ...options, dataDir });
   await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
-  const { port } = app.server.address();
-  const baseUrl = `http://127.0.0.1:${port}`;
-  return {
-    ...app,
-    baseUrl,
-    async close() {
-      await new Promise((resolve) => app.server.close(resolve));
-      if (ownTempDir) {
-        rmSync(dataDir, { recursive: true, force: true });
-      }
-    },
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+  const close = async () => {
+    await new Promise((resolve) => app.server.close(resolve));
+    if (ownTempDir) rmSync(dataDir, { recursive: true, force: true });
   };
+  if (t) t.after(close);
+  return { ...app, baseUrl, close };
 }
 
-async function apiJson(baseUrl, pathname, init) {
+async function apiJson(baseUrl, pathname, payload, method = payload === undefined ? "GET" : "POST") {
+  const init = { method };
+  if (payload !== undefined) {
+    init.headers = { "Content-Type": "application/json" };
+    init.body = JSON.stringify(payload);
+  }
   const res = await fetch(`${baseUrl}${pathname}`, init);
-  const body = await res.json();
-  return { status: res.status, ok: res.ok, body };
+  return { status: res.status, ok: res.ok, body: await res.json() };
 }
 
-test("computeOptimizationFingerprint is deterministic and sensitive to collection, settings, version, cards, opponents (excluding threads)", () => {
+test("computeOptimizationFingerprint is deterministic and sensitive to all relevant inputs (excluding threads)", () => {
   const base = {
     optimizerVersion: OPTIMIZER_VERSION,
     collectionHash: "a".repeat(64),
@@ -120,347 +117,319 @@ test("computeOptimizationFingerprint is deterministic and sensitive to collectio
   };
 
   const fpBase = computeOptimizationFingerprint(base);
-  const fpSameReordered = computeOptimizationFingerprint({
-    ...base,
-    simSettings: {
-      finalGamesPerOpp: TINY_SIM_SETTINGS.finalGamesPerOpp,
-      gamesPerOpp: TINY_SIM_SETTINGS.gamesPerOpp,
-      generations: TINY_SIM_SETTINGS.generations,
-      population: TINY_SIM_SETTINGS.population,
-      bot: TINY_SIM_SETTINGS.bot,
+  assert.equal(
+    fpBase,
+    computeOptimizationFingerprint({
+      ...base,
+      simSettings: {
+        finalGamesPerOpp: TINY_SIM_SETTINGS.finalGamesPerOpp,
+        gamesPerOpp: TINY_SIM_SETTINGS.gamesPerOpp,
+        generations: TINY_SIM_SETTINGS.generations,
+        population: TINY_SIM_SETTINGS.population,
+        bot: TINY_SIM_SETTINGS.bot,
+        threads: 8,
+      },
+    }),
+  );
+
+  for (const override of [
+    { collectionHash: "b".repeat(64) },
+    { optimizerVersion: "999" },
+    { cardsHash: "c".repeat(64) },
+    { opponentsHash: "d".repeat(64) },
+    { simSettings: { ...TINY_SIM_SETTINGS, bot: "hard-main" } },
+    { simSettings: { ...TINY_SIM_SETTINGS, population: 6 } },
+    { simSettings: { ...TINY_SIM_SETTINGS, generations: 3 } },
+    { simSettings: { ...TINY_SIM_SETTINGS, gamesPerOpp: 2 } },
+    { simSettings: { ...TINY_SIM_SETTINGS, finalGamesPerOpp: 5 } },
+  ]) {
+    assert.notEqual(fpBase, computeOptimizationFingerprint({ ...base, ...override }));
+  }
+});
+
+test("hasViableTrio and buildTrioPool match getViableTrios across color and copy-cap edge cases", () => {
+  const byColor = (type, color) => CARDS.filter((c) => c.type === type && c.color === color);
+  const blueL = byColor("Legend", "Blue");
+  const redL = byColor("Legend", "Red");
+  const greenL = byColor("Legend", "Green");
+  const mainCounts = (cards, qty) => Object.fromEntries(cards.map((c) => [c.id, qty]));
+
+  const cases = [
+    // Duplicate copies of fewer than 3 distinct legends -> false
+    { legends: { [blueL[0].id]: 3, [blueL[1].id]: 2 }, main: mainCounts(byColor("Unit", "Blue"), 3), expected: false },
+    // 3 Blue legends, 39 capped Blue cards (4th copy doesn't count) + off-color Red cards -> false
+    {
+      legends: { [blueL[0].id]: 1, [blueL[1].id]: 1, [blueL[2].id]: 1 },
+      main: { ...mainCounts(byColor("Unit", "Blue").slice(0, 13), 5), ...mainCounts(byColor("Unit", "Red"), 3) },
+      expected: false,
     },
-  });
-  assert.equal(fpBase, fpSameReordered);
+    // 3 Blue legends, 40 Blue cards -> true
+    {
+      legends: { [blueL[0].id]: 1, [blueL[1].id]: 1, [blueL[2].id]: 1 },
+      main: mainCounts([...byColor("Unit", "Blue"), ...byColor("Gear", "Blue")].slice(0, 14), 3),
+      expected: true,
+    },
+    // 2 Blue + 1 Red legends, 21 Blue + 21 Red main cards -> true (2-color union)
+    {
+      legends: { [blueL[0].id]: 1, [blueL[1].id]: 1, [redL[0].id]: 1 },
+      main: {
+        ...mainCounts(byColor("Unit", "Blue").slice(0, 7), 3),
+        ...mainCounts(byColor("Unit", "Red").slice(0, 7), 3),
+      },
+      expected: true,
+    },
+    // 1 Blue + 1 Red + 1 Green legends, 15 each -> true (3-color union)
+    {
+      legends: { [blueL[0].id]: 1, [redL[0].id]: 1, [greenL[0].id]: 1 },
+      main: {
+        ...mainCounts(byColor("Unit", "Blue").slice(0, 5), 3),
+        ...mainCounts(byColor("Unit", "Red").slice(0, 5), 3),
+        ...mainCounts(byColor("Unit", "Green").slice(0, 5), 3),
+      },
+      expected: true,
+    },
+  ];
 
-  // Threads is ignored when computing fingerprint
-  const fpWithThreads = computeOptimizationFingerprint({
-    ...base,
-    simSettings: { ...TINY_SIM_SETTINGS, threads: 8 },
-  });
-  assert.equal(fpBase, fpWithThreads);
+  for (const c of cases) {
+    const trios = getViableTrios(c.legends, c.main, CARD_BY_ID);
+    assert.equal(hasViableTrio(c.legends, c.main, CARD_BY_ID), c.expected);
+    assert.equal(trios.length > 0, c.expected);
+    if (trios.length > 0) {
+      const built = buildTrioPool(trios[0].legends, c.main, CARD_BY_ID);
+      assert.deepEqual(built.pool, trios[0].pool);
+      assert.equal(built.total, trios[0].total);
+    }
+  }
+});
 
-  // Every relevant input changes the fingerprint
-  assert.notEqual(
-    fpBase,
-    computeOptimizationFingerprint({ ...base, collectionHash: "b".repeat(64) }),
-  );
-  assert.notEqual(
-    fpBase,
-    computeOptimizationFingerprint({ ...base, optimizerVersion: "999" }),
-  );
-  assert.notEqual(
-    fpBase,
-    computeOptimizationFingerprint({ ...base, cardsHash: "c".repeat(64) }),
-  );
-  assert.notEqual(
-    fpBase,
-    computeOptimizationFingerprint({ ...base, opponentsHash: "d".repeat(64) }),
-  );
+test("legacy seed upgrades on optimize, ignores last-sim-hash.txt, validates decks, skips when fresh, and honors force", async (t) => {
+  const srv = await startTempServer(t);
+  const col = (await apiJson(srv.baseUrl, "/api/collection")).body;
+  const initialRes = (await apiJson(srv.baseUrl, "/api/results")).body;
 
-  for (const [key, value] of [
+  assert.equal(initialRes.status, "legacy");
+  assert.equal(initialRes.freshness.status, "legacy");
+  assert.equal(initialRes.freshness.isLegacy, true);
+  assert.equal(initialRes.freshness.isCurrent, false);
+  assert.ok(initialRes.champion?.decklistText);
+
+  const legacyHashFile = path.join(srv.dataDir, "last-sim-hash.txt");
+  writeFileSync(legacyHashFile, `${col.sha256}\n`, "utf8");
+
+  const worker = makeDeterministicWorker();
+  const run1 = await optimize(srv, worker, { threads: 1 });
+  assert.equal(run1.action, "updated");
+  assert.equal(run1.status, "ok");
+  assert.ok(worker.getCalls() > 0);
+
+  const afterRun1 = (await apiJson(srv.baseUrl, "/api/results")).body;
+  assert.equal(afterRun1.status, "ok");
+  assert.equal(afterRun1.freshness.status, "current");
+  assert.equal(afterRun1.freshness.isCurrent, true);
+  assert.equal(afterRun1.fingerprint, run1.fingerprint);
+
+  // Reject unsupported bot and forged no_viable_trio when viable trios exist
+  const unsupported = structuredClone(afterRun1);
+  unsupported.simSettings.bot = "unknown";
+  unsupported.fingerprint = computeOptimizationFingerprint(unsupported);
+  assert.equal((await apiJson(srv.baseUrl, "/api/results", unsupported)).status, 422);
+
+  const forgedNoTrio = {
+    ...afterRun1,
+    status: "no_viable_trio",
+    champion: null,
+    topDecks: [],
+  };
+  assert.equal((await apiJson(srv.baseUrl, "/api/results", forgedNoTrio)).status, 422);
+  assert.equal((await apiJson(srv.baseUrl, "/api/results")).body.fingerprint, run1.fingerprint);
+
+  // Tampered deck exceeding copy cap or invalid legends/decklist is stale and recomputed
+  for (const mutate of [
+    (r) => r.champion.main.fill(r.champion.main[0]),
+    (r) => {
+      r.champion.legends = [r.champion.legends[0], r.champion.legends[0], r.champion.legends[1]];
+    },
+    (r) => {
+      r.champion.legends = [null, null, null];
+      r.champion.decklistText = "garbage";
+    },
+  ]) {
+    const tampered = structuredClone(afterRun1);
+    mutate(tampered);
+    writeFileSync(srv.resultsFile, JSON.stringify(tampered));
+    assert.equal((await apiJson(srv.baseUrl, "/api/results")).body.status, "stale");
+  }
+  assert.equal((await optimize(srv, worker)).action, "updated");
+
+  // Same inputs with different threads skips; force recomputes; never creates last-sim-hash.txt
+  worker.resetCalls();
+  const run2 = await optimize(srv, worker, { threads: 4 });
+  assert.equal(run2.action, "skipped");
+  assert.equal(worker.getCalls(), 0);
+
+  const runForced = await optimize(srv, worker, { force: true, threads: 1 });
+  assert.equal(runForced.action, "updated");
+  assert.ok(worker.getCalls() > 0);
+
+  unlinkSync(legacyHashFile);
+  await optimize(srv, worker, { force: true, threads: 1 });
+  assert.equal(existsSync(legacyHashFile), false);
+});
+
+test("missing results, corrupt results, and sim settings changes recompute", async (t) => {
+  const srv = await startTempServer(t);
+  const worker = makeDeterministicWorker();
+  assert.equal((await optimize(srv, worker)).action, "updated");
+
+  // Deleted latest-results.json must not resurrect initial-results.json
+  unlinkSync(srv.resultsFile);
+  const missingRes = (await apiJson(srv.baseUrl, "/api/results")).body;
+  assert.equal(missingRes.empty, true);
+  assert.equal(missingRes.status, "missing");
+  assert.equal(missingRes.champion, null);
+
+  worker.resetCalls();
+  assert.equal((await optimize(srv, worker)).action, "updated");
+  assert.ok(worker.getCalls() > 0);
+
+  // Corrupt JSON returns 200 missing and recomputes
+  writeFileSync(srv.resultsFile, "{corrupt json", "utf8");
+  const corruptResp = await apiJson(srv.baseUrl, "/api/results");
+  assert.equal(corruptResp.status, 200);
+  assert.equal(corruptResp.body.freshness.status, "missing");
+
+  worker.resetCalls();
+  assert.equal((await optimize(srv, worker)).action, "updated");
+  assert.ok(worker.getCalls() > 0);
+
+  for (const [key, nextVal] of [
     ["bot", "hard-main"],
-    ["population", 6],
+    ["population", 5],
     ["generations", 3],
     ["gamesPerOpp", 2],
-    ["finalGamesPerOpp", 5],
+    ["finalGamesPerOpp", 3],
   ]) {
-    assert.notEqual(
-      fpBase,
-      computeOptimizationFingerprint({
-        ...base,
-        simSettings: { ...TINY_SIM_SETTINGS, [key]: value },
-      }),
-      `Changing ${key} must change fingerprint`,
-    );
-  }
-});
-
-test("legacy seed report is preserved with clear legacy status, ignores last-sim-hash.txt, upgrades on optimize, skips when fresh, and honors force", async () => {
-  const srv = await startTempServer();
-  try {
-    const col = (await apiJson(srv.baseUrl, "/api/collection")).body;
-    const initialRes = (await apiJson(srv.baseUrl, "/api/results")).body;
-
-    // Preserved legacy seed report with clear legacy status (not current)
-    assert.equal(initialRes.status, "legacy");
-    assert.equal(initialRes.freshness.status, "legacy");
-    assert.equal(initialRes.freshness.isLegacy, true);
-    assert.equal(initialRes.freshness.isCurrent, false);
-    assert.ok(initialRes.champion?.decklistText, "Legacy seed champion should be preserved");
-
-    // Pre-populate a matching last-sim-hash.txt to prove it is no longer authoritative
-    const legacyHashFile = path.join(srv.dataDir, "last-sim-hash.txt");
-    writeFileSync(legacyHashFile, `${col.sha256}\n`, "utf8");
-
-    const worker = makeDeterministicWorker();
-    const run1 = await optimize(srv, worker, { threads: 1 });
-    assert.equal(run1.action, "updated");
-    assert.equal(run1.status, "ok");
+    const nextSettings = { ...TINY_SIM_SETTINGS, [key]: nextVal };
+    worker.resetCalls();
+    assert.equal((await optimize(srv, worker, { simSettings: nextSettings })).action, "updated");
     assert.ok(worker.getCalls() > 0);
 
-    const afterRun1 = (await apiJson(srv.baseUrl, "/api/results")).body;
-    assert.equal(afterRun1.status, "ok");
-    assert.equal(afterRun1.freshness.status, "current");
-    assert.equal(afterRun1.freshness.isCurrent, true);
-    assert.equal(afterRun1.fingerprint, run1.fingerprint);
-    assert.ok(afterRun1.champion?.decklistText);
-
-    const unsupported = structuredClone(afterRun1);
-    unsupported.simSettings.bot = "unknown";
-    unsupported.fingerprint = computeOptimizationFingerprint(unsupported);
-    const rejected = await apiJson(srv.baseUrl, "/api/results", {
-      method: "POST", body: JSON.stringify(unsupported),
-    });
-    assert.equal(rejected.status, 422);
-    assert.equal((await apiJson(srv.baseUrl, "/api/results")).body.fingerprint, run1.fingerprint);
-
-    const badDeck = structuredClone(afterRun1);
-    badDeck.champion.main.fill(badDeck.champion.main[0]);
-    writeFileSync(srv.resultsFile, JSON.stringify(badDeck));
-    assert.equal((await apiJson(srv.baseUrl, "/api/results")).body.status, "stale");
-
-    const invalid = structuredClone(afterRun1);
-    invalid.champion.legends = [null, null, null];
-    invalid.champion.decklistText = "garbage";
-    writeFileSync(srv.resultsFile, JSON.stringify(invalid));
-    assert.equal((await apiJson(srv.baseUrl, "/api/results")).body.status, "stale");
-    assert.equal((await optimize(srv, worker)).action, "updated");
-
-    // Second run with same inputs (even with different threads) skips
     worker.resetCalls();
-    const run2 = await optimize(srv, worker, { threads: 4 });
-    assert.equal(run2.action, "skipped");
-    assert.equal(run2.status, "ok");
+    assert.equal((await optimize(srv, worker, { simSettings: nextSettings })).action, "skipped");
     assert.equal(worker.getCalls(), 0);
-
-    // FORCE recomputes even when stored result is current and matches fingerprint
-    const runForced = await optimize(srv, worker, { force: true, threads: 1 });
-    assert.equal(runForced.action, "updated");
-    assert.equal(runForced.status, "ok");
-    assert.ok(worker.getCalls() > 0);
-
-    // Ensure optimizer did not create a new last-sim-hash.txt when deleted
-    unlinkSync(legacyHashFile);
-    await optimize(srv, worker, { force: true, threads: 1 });
-    assert.equal(existsSync(legacyHashFile), false);
-  } finally {
-    await srv.close();
   }
 });
 
-test("missing results, corrupt results, and sim settings changes must recompute", async () => {
-  const srv = await startTempServer();
-  try {
-    const worker = makeDeterministicWorker();
-
-    // First produce a fresh result
-    const initialRun = await optimize(srv, worker);
-    assert.equal(initialRun.action, "updated");
-
-    // 1. Delete latest-results.json -> must NOT resurrect initial-results.json, must return missing & recompute
-    unlinkSync(srv.resultsFile);
-    const missingRes = (await apiJson(srv.baseUrl, "/api/results")).body;
-    assert.equal(missingRes.empty, true);
-    assert.equal(missingRes.status, "missing");
-    assert.equal(missingRes.freshness.status, "missing");
-    assert.equal(missingRes.champion, null);
-
-    worker.resetCalls();
-    const recomputeMissing = await optimize(srv, worker);
-    assert.equal(recomputeMissing.action, "updated");
-    assert.ok(worker.getCalls() > 0);
-
-    // 2. Corrupt latest-results.json -> returns missing (no 500) and recomputes
-    writeFileSync(srv.resultsFile, "{corrupt json", "utf8");
-    const corruptResp = await apiJson(srv.baseUrl, "/api/results");
-    assert.equal(corruptResp.status, 200);
-    assert.equal(corruptResp.body.freshness.status, "missing");
-    assert.equal(corruptResp.body.champion, null);
-
-    worker.resetCalls();
-    const recomputeCorrupt = await optimize(srv, worker);
-    assert.equal(recomputeCorrupt.action, "updated");
-    assert.ok(worker.getCalls() > 0);
-
-    // 3. Changing any relevant simulation setting must recompute
-    for (const [key, nextVal] of [
-      ["bot", "hard-main"],
-      ["population", 5],
-      ["generations", 3],
-      ["gamesPerOpp", 2],
-      ["finalGamesPerOpp", 3],
-    ]) {
-      const nextSettings = { ...TINY_SIM_SETTINGS, [key]: nextVal };
-      worker.resetCalls();
-      const runChanged = await optimize(srv, worker, { simSettings: nextSettings });
-      assert.equal(runChanged.action, "updated", `Changing ${key} should recompute`);
-      assert.ok(worker.getCalls() > 0);
-
-      // Re-running with the same changed settings should now skip
-      worker.resetCalls();
-      const runSame = await optimize(srv, worker, { simSettings: nextSettings });
-      assert.equal(runSame.action, "skipped", `Repeating unchanged ${key} should skip`);
-      assert.equal(worker.getCalls(), 0);
-    }
-  } finally {
-    await srv.close();
-  }
-});
-
-test("version, cards, or opponents changes invalidate stored results as stale and trigger recompute", async () => {
+test("version, cards, or opponents changes invalidate stored results as stale", async (t) => {
   const dataDir = mkdtempSync(path.join(os.tmpdir(), "cp-tcg-ver-"));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const worker = makeDeterministicWorker();
+
+  const srv1 = await startTempServer(null, { dataDir, optimizerVersion: "2" });
   try {
-    const worker = makeDeterministicWorker();
-
-    // Run server v2 and produce a current report
-    const srv1 = await startTempServer({ dataDir, optimizerVersion: "2" });
-    try {
-      const r1 = await optimize(srv1, worker, { optimizerVersion: "2" });
-      assert.equal(r1.action, "updated");
-    } finally {
-      await srv1.close();
-    }
-
-    // Restart with bumped optimizerVersion -> stored report is now stale and hides outdated champion
-    const srv2 = await startTempServer({ dataDir, optimizerVersion: "3" });
-    try {
-      const resBefore = (await apiJson(srv2.baseUrl, "/api/results")).body;
-      assert.equal(resBefore.freshness.status, "stale");
-      assert.equal(resBefore.freshness.isCurrent, false);
-      assert.equal(resBefore.champion, null);
-
-      worker.resetCalls();
-      const r2 = await optimize(srv2, worker, { optimizerVersion: "3" });
-      assert.equal(r2.action, "updated");
-      assert.ok(worker.getCalls() > 0);
-
-      // Now run optimizer with modified opponents -> must recompute even though server has v3
-      const modifiedOpponents = OPPONENTS.slice(0, Math.max(1, OPPONENTS.length - 1));
-      worker.resetCalls();
-      await assert.rejects(optimize(srv2, worker, { optimizerVersion: "3", opponents: modifiedOpponents }), /HTTP 422/);
-      assert.ok(worker.getCalls() > 0);
-      assert.equal((await apiJson(srv2.baseUrl, "/api/results")).body.fingerprint, r2.fingerprint);
-    } finally {
-      await srv2.close();
-    }
-
-    // Restart server with modified cards -> stored report is stale
-    const modifiedCards = CARDS.map((c, idx) => (idx === 0 ? { ...c, text: `${c.text} (errata)` } : c));
-    const srv3 = await startTempServer({ dataDir, optimizerVersion: "3", cards: modifiedCards });
-    try {
-      const resCardsChanged = (await apiJson(srv3.baseUrl, "/api/results")).body;
-      assert.equal(resCardsChanged.freshness.status, "stale");
-      assert.equal(resCardsChanged.champion, null);
-    } finally {
-      await srv3.close();
-    }
+    assert.equal((await optimize(srv1, worker, { optimizerVersion: "2" })).action, "updated");
   } finally {
-    rmSync(dataDir, { recursive: true, force: true });
+    await srv1.close();
   }
-});
 
-test("stale results and no-viable-trio do not show outdated champion as current; reverting restores preserved report", async () => {
-  const srv = await startTempServer();
+  const srv2 = await startTempServer(null, { dataDir, optimizerVersion: "3" });
   try {
-    const worker = makeDeterministicWorker();
+    const before = (await apiJson(srv2.baseUrl, "/api/results")).body;
+    assert.equal(before.freshness.status, "stale");
+    assert.equal(before.champion, null);
 
-    // Establish a current champion
-    const first = await optimize(srv, worker);
-    assert.equal(first.action, "updated");
-    assert.equal(first.status, "ok");
-
-    // Mutate collection by +1 card -> POST /api/card immediately returns stale results with champion: null
-    const addResp = await apiJson(srv.baseUrl, "/api/card", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id: "floor_it", delta: 1 }),
-    });
-    assert.equal(addResp.status, 200);
-    assert.equal(addResp.body.results.freshness.status, "stale");
-    assert.equal(addResp.body.results.champion, null);
-    assert.deepEqual(addResp.body.results.topDecks, []);
-
-    // Reverting the mutation restores current status (stored file was not destroyed)
-    const revertResp = await apiJson(srv.baseUrl, "/api/card", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id: "floor_it", delta: -1 }),
-    });
-    assert.equal(revertResp.body.results.freshness.status, "current");
-    assert.ok(revertResp.body.results.champion?.decklistText);
-
-    // Remove Legends so fewer than 3 Legends remain -> no viable trio
-    const col = (await apiJson(srv.baseUrl, "/api/collection")).body;
-    const legendIds = Object.keys(col.collectionLegends);
-    for (const id of legendIds.slice(0, legendIds.length - 2)) {
-      const r = await apiJson(srv.baseUrl, "/api/card", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id, count: 0 }),
-      });
-      assert.equal(r.body.results.freshness.status, "stale");
-      assert.equal(r.body.results.champion, null);
-    }
-
-    // Run optimizer -> records explicit no_viable_trio replacing old champion
     worker.resetCalls();
-    const noTrioRun = await optimize(srv, worker, {
-      async fetchImpl(url, init) {
-        const response = await fetch(url, init);
-        if (init?.method !== "POST") return response;
-        await response.body.cancel();
-        return new Response(null, { status: response.status });
-      },
-    });
-    assert.equal(noTrioRun.action, "updated");
-    assert.equal(noTrioRun.status, "no_viable_trio");
-    assert.equal(worker.getCalls(), 0);
+    const r2 = await optimize(srv2, worker, { optimizerVersion: "3" });
+    assert.equal(r2.action, "updated");
+    assert.ok(worker.getCalls() > 0);
 
-    const noTrioStored = (await apiJson(srv.baseUrl, "/api/results")).body;
-    assert.equal(noTrioStored.status, "no_viable_trio");
-    assert.equal(noTrioStored.freshness.status, "no_viable_trio");
-    assert.equal(noTrioStored.freshness.isCurrent, true);
-    assert.equal(noTrioStored.champion, null);
-    assert.deepEqual(noTrioStored.topDecks, []);
-
-    // Running optimizer again with same non-viable collection skips
-    const noTrioRepeat = await optimize(srv, worker);
-    assert.equal(noTrioRepeat.action, "skipped");
-    assert.equal(noTrioRepeat.status, "no_viable_trio");
-
-    // Bulk-adding a missing Legend back flips status to stale and optimizer recovers a champion
-    const restoreLegend = CARDS.find((c) => c.id === legendIds[0]);
-    const bulkResp = await apiJson(srv.baseUrl, "/api/bulk-add", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: `1 ${restoreLegend.displayName}` }),
-    });
-    assert.equal(bulkResp.status, 200);
-    assert.equal(bulkResp.body.results.freshness.status, "stale");
-    assert.equal(bulkResp.body.results.champion, null);
-
-    const recovered = await optimize(srv, worker);
-    assert.equal(recovered.action, "updated");
-    assert.equal(recovered.status, "ok");
-    assert.ok(recovered.report.champion?.decklistText);
+    // Mismatched opponentsHash recomputes and server rejects with 422 without clobbering
+    worker.resetCalls();
+    await assert.rejects(
+      optimize(srv2, worker, { optimizerVersion: "3", opponents: OPPONENTS.slice(0, -1) }),
+      /HTTP 422/,
+    );
+    assert.ok(worker.getCalls() > 0);
+    assert.equal((await apiJson(srv2.baseUrl, "/api/results")).body.fingerprint, r2.fingerprint);
   } finally {
-    await srv.close();
+    await srv2.close();
+  }
+
+  const modifiedCards = CARDS.map((c, idx) => (idx === 0 ? { ...c, text: `${c.text} (errata)` } : c));
+  const srv3 = await startTempServer(null, { dataDir, optimizerVersion: "3", cards: modifiedCards });
+  try {
+    const res = (await apiJson(srv3.baseUrl, "/api/results")).body;
+    assert.equal(res.freshness.status, "stale");
+    assert.equal(res.champion, null);
+  } finally {
+    await srv3.close();
   }
 });
 
-test("legacy pre-fingerprint report with real collectionHash is preserved as legacy until collection changes", async () => {
-  const srv = await startTempServer();
-  try {
-    const col = (await apiJson(srv.baseUrl, "/api/collection")).body;
-    const legacyReport = {
+test("stale, revert, no-viable-trio (with empty POST body), and recovery", async (t) => {
+  const srv = await startTempServer(t);
+  const worker = makeDeterministicWorker();
+  assert.equal((await optimize(srv, worker)).action, "updated");
+
+  const addResp = await apiJson(srv.baseUrl, "/api/card", { id: "floor_it", delta: 1 });
+  assert.equal(addResp.body.results.freshness.status, "stale");
+  assert.equal(addResp.body.results.champion, null);
+  assert.deepEqual(addResp.body.results.topDecks, []);
+
+  const revertResp = await apiJson(srv.baseUrl, "/api/card", { id: "floor_it", delta: -1 });
+  assert.equal(revertResp.body.results.freshness.status, "current");
+  assert.ok(revertResp.body.results.champion?.decklistText);
+
+  const col = (await apiJson(srv.baseUrl, "/api/collection")).body;
+  const legendIds = Object.keys(col.collectionLegends);
+  for (const id of legendIds.slice(0, legendIds.length - 2)) {
+    const r = await apiJson(srv.baseUrl, "/api/card", { id, count: 0 });
+    assert.equal(r.body.results.freshness.status, "stale");
+    assert.equal(r.body.results.champion, null);
+  }
+
+  worker.resetCalls();
+  const noTrioRun = await optimize(srv, worker, {
+    async fetchImpl(url, init) {
+      const response = await fetch(url, init);
+      if (init?.method !== "POST") return response;
+      await response.body.cancel();
+      return new Response(null, { status: response.status });
+    },
+  });
+  assert.equal(noTrioRun.action, "updated");
+  assert.equal(noTrioRun.status, "no_viable_trio");
+  assert.equal(worker.getCalls(), 0);
+
+  const noTrioStored = (await apiJson(srv.baseUrl, "/api/results")).body;
+  assert.equal(noTrioStored.status, "no_viable_trio");
+  assert.equal(noTrioStored.freshness.isCurrent, true);
+  assert.equal(noTrioStored.champion, null);
+
+  assert.equal((await optimize(srv, worker)).action, "skipped");
+
+  const restoreLegend = CARDS.find((c) => c.id === legendIds[0]);
+  const bulkResp = await apiJson(srv.baseUrl, "/api/bulk-add", { text: `1 ${restoreLegend.displayName}` });
+  assert.equal(bulkResp.body.results.freshness.status, "stale");
+  assert.equal(bulkResp.body.results.champion, null);
+
+  const recovered = await optimize(srv, worker);
+  assert.equal(recovered.action, "updated");
+  assert.equal(recovered.status, "ok");
+  assert.ok(recovered.report.champion?.decklistText);
+});
+
+test("legacy pre-fingerprint report with real collectionHash toggles stale/legacy cleanly on edit/undo", async (t) => {
+  const srv = await startTempServer(t);
+  const col = (await apiJson(srv.baseUrl, "/api/collection")).body;
+  writeFileSync(
+    srv.resultsFile,
+    JSON.stringify({
       generatedAt: "2026-12-05T00:00:00.000Z",
       collectionHash: col.sha256,
       summary: "Legacy auto-optimized champion",
       champion: {
         name: "Legacy Champ",
-        trio: "Jackie+V+Viktor",
-        size: 40,
-        mediumWinRate: 0.5,
         legends: [
           "jackie_welles_pour_one_out_for_me",
           "v_corporate_exile",
@@ -469,508 +438,270 @@ test("legacy pre-fingerprint report with real collectionHash is preserved as leg
         decklistText: "# Legacy Champ\n\n// Legends (3)\n1 Jackie Welles: Pour One Out For Me",
       },
       topDecks: [],
-    };
-    writeFileSync(srv.resultsFile, JSON.stringify(legacyReport, null, 2), "utf8");
+    }),
+  );
 
-    const resMatching = (await apiJson(srv.baseUrl, "/api/results")).body;
-    assert.equal(resMatching.status, "legacy");
-    assert.equal(resMatching.freshness.status, "legacy");
-    assert.equal(resMatching.freshness.isLegacy, true);
-    assert.equal(resMatching.freshness.isCurrent, false);
-    assert.equal(resMatching.champion.name, "Legacy Champ");
+  const resMatching = (await apiJson(srv.baseUrl, "/api/results")).body;
+  assert.equal(resMatching.status, "legacy");
+  assert.equal(resMatching.freshness.isLegacy, true);
+  assert.equal(resMatching.champion.name, "Legacy Champ");
 
-    // Mutate collection -> legacy report becomes stale and champion is hidden
-    const mutated = await apiJson(srv.baseUrl, "/api/card", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id: "delamain_cab", delta: 1 }),
-    });
-    assert.equal(mutated.body.results.freshness.status, "stale");
-    assert.equal(mutated.body.results.freshness.isLegacy, true);
-    assert.equal(mutated.body.results.champion, null);
+  const mutated = await apiJson(srv.baseUrl, "/api/card", { id: "delamain_cab", delta: 1 });
+  assert.equal(mutated.body.results.freshness.status, "stale");
+  assert.equal(mutated.body.results.freshness.isLegacy, true);
+  assert.equal(mutated.body.results.champion, null);
 
-    // Undo mutation -> preserved legacy report is still intact on disk
-    const undone = await apiJson(srv.baseUrl, "/api/card", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id: "delamain_cab", delta: -1 }),
-    });
-    assert.equal(undone.body.results.freshness.status, "legacy");
-    assert.equal(undone.body.results.champion.name, "Legacy Champ");
-  } finally {
-    await srv.close();
-  }
+  const undone = await apiJson(srv.baseUrl, "/api/card", { id: "delamain_cab", delta: -1 });
+  assert.equal(undone.body.results.freshness.status, "legacy");
+  assert.equal(undone.body.results.champion.name, "Legacy Champ");
 });
 
-test("handles collection changes during optimization (mid-evolution, mid-final, 409 server guard, and max-attempts abort)", async () => {
-  const srv = await startTempServer();
-  try {
-    // 1. Direct POST /api/results with stale collectionHash is rejected atomically with 409
-    const stalePost = await apiJson(srv.baseUrl, "/api/results", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        status: "ok",
-        collectionHash: "0".repeat(64),
-        champion: { name: "Stale", legends: ["a", "b", "c"], decklistText: "1 Foo" },
-      }),
-    });
-    assert.equal(stalePost.status, 409);
-    assert.equal(stalePost.body.code, "COLLECTION_CHANGED");
+test("handles concurrent collection changes (400/409 guards, mid-evolution, mid-final, max-attempts abort)", async (t) => {
+  const srv = await startTempServer(t);
 
-    // 2. Collection changes mid-evolution on attempt 1 -> optimizer discards obsolete run, retries, posts fresh result
-    let mutatedMidEvolve = false;
-    const evolveRaceWorker = makeDeterministicWorker(async (req) => {
+  assert.equal((await apiJson(srv.baseUrl, "/api/results", { status: "ok" })).status, 400);
+  const stalePost = await apiJson(srv.baseUrl, "/api/results", {
+    status: "ok",
+    collectionHash: "0".repeat(64),
+    champion: { name: "Stale", legends: ["a", "b", "c"], decklistText: "1 Foo" },
+  });
+  assert.equal(stalePost.status, 409);
+  assert.equal(stalePost.body.code, "COLLECTION_CHANGED");
+
+  let mutatedMidEvolve = false;
+  const race1 = await optimize(
+    srv,
+    makeDeterministicWorker(async (req) => {
       if (!mutatedMidEvolve && req.phase === "evolve" && req.attempt === 1) {
         mutatedMidEvolve = true;
-        await apiJson(srv.baseUrl, "/api/card", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ id: "floor_it", delta: 1 }),
-        });
+        await apiJson(srv.baseUrl, "/api/card", { id: "floor_it", delta: 1 });
       }
-    });
+    }),
+  );
+  const col1 = (await apiJson(srv.baseUrl, "/api/collection")).body;
+  assert.equal(race1.action, "updated");
+  assert.equal(race1.attempts, 2);
+  assert.equal(race1.collectionHash, col1.sha256);
 
-    const race1 = await optimize(srv, evolveRaceWorker);
-    const colAfterRace1 = (await apiJson(srv.baseUrl, "/api/collection")).body;
-    assert.equal(race1.action, "updated");
-    assert.equal(race1.attempts, 2);
-    assert.equal(race1.collectionHash, colAfterRace1.sha256);
-
-    const storedAfterRace1 = (await apiJson(srv.baseUrl, "/api/results")).body;
-    assert.equal(storedAfterRace1.freshness.status, "current");
-    assert.equal(storedAfterRace1.collectionHash, colAfterRace1.sha256);
-
-    // 3. Collection changes during final evaluation on attempt 1 -> discards stale result, retries, posts fresh result
-    let mutatedMidFinal = false;
-    const finalRaceWorker = makeDeterministicWorker(async (req) => {
+  let mutatedMidFinal = false;
+  const race2 = await optimize(
+    srv,
+    makeDeterministicWorker(async (req) => {
       if (!mutatedMidFinal && req.phase === "final" && req.attempt === 1) {
         mutatedMidFinal = true;
-        await apiJson(srv.baseUrl, "/api/card", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ id: "kiroshi_optics", delta: 1 }),
-        });
+        await apiJson(srv.baseUrl, "/api/card", { id: "kiroshi_optics", delta: 1 });
       }
-    });
+    }),
+    { force: true },
+  );
+  assert.equal(race2.action, "updated");
+  assert.equal(race2.attempts, 2);
 
-    const race2 = await optimize(srv, finalRaceWorker, { force: true });
-    const colAfterRace2 = (await apiJson(srv.baseUrl, "/api/collection")).body;
-    assert.equal(race2.action, "updated");
-    assert.equal(race2.attempts, 2);
-    assert.equal(race2.collectionHash, colAfterRace2.sha256);
-
-    // 4. Continuous collection changes exceeding maxAttempts -> aborts without writing stale champion
-    const alwaysMutatingWorker = makeDeterministicWorker(async (req) => {
+  const aborted = await optimize(
+    srv,
+    makeDeterministicWorker(async (req) => {
       if (req.phase === "evolve" && req.generation === 0) {
-        await apiJson(srv.baseUrl, "/api/card", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ id: "delamain_cab", delta: 1 }),
-        });
+        await apiJson(srv.baseUrl, "/api/card", { id: "delamain_cab", delta: 1 });
       }
-    });
+    }),
+    { force: true, maxAttempts: 2 },
+  );
+  assert.equal(aborted.action, "aborted");
+  assert.equal(aborted.reason, "collection_changed");
+  assert.equal(aborted.attempts, 2);
 
-    const aborted = await optimize(srv, alwaysMutatingWorker, { force: true, maxAttempts: 2 });
-    assert.equal(aborted.action, "aborted");
-    assert.equal(aborted.reason, "collection_changed");
-    assert.equal(aborted.attempts, 2);
-
-    // Stored result must still reflect stale (NOT overwritten with an intermediate stale champion)
-    const afterAbort = (await apiJson(srv.baseUrl, "/api/results")).body;
-    assert.equal(afterAbort.freshness.status, "stale");
-    assert.equal(afterAbort.champion, null);
-  } finally {
-    await srv.close();
-  }
+  const afterAbort = (await apiJson(srv.baseUrl, "/api/results")).body;
+  assert.equal(afterAbort.freshness.status, "stale");
+  assert.equal(afterAbort.champion, null);
 });
 
-test("UI script updates champion view immediately on card and bulk mutations and hides stale/no-viable-trio champions", async () => {
-  const srv = await startTempServer();
-  try {
-    const scriptMatch = INDEX_HTML.match(/<script>([\s\S]*?)<\/script>/);
-    assert.ok(scriptMatch, "Expected inline <script> in public/index.html");
-    const inlineScript = scriptMatch[1];
+test("UI sync controller serializes startup, edits, bulk drafts, delayed refresh, aborted body, and status views", async (t) => {
+  const srv = await startTempServer(t);
 
-    // Lightweight offline DOM stub sufficient to execute public/index.html's real script
-    class MockClassList {
-      constructor(el) {
-        this.el = el;
-        this.set = new Set();
-      }
-      _sync() {
-        this.el._className = [...this.set].join(" ");
-      }
-      setFromString(str) {
-        this.set = new Set(String(str || "").split(/\s+/).filter(Boolean));
-        this._sync();
-      }
-      add(...cls) {
-        cls.forEach((c) => this.set.add(c));
-        this._sync();
-      }
-      remove(...cls) {
-        cls.forEach((c) => this.set.delete(c));
-        this._sync();
-      }
-      toggle(c, force) {
-        const next = force === undefined ? !this.set.has(c) : Boolean(force);
-        if (next) this.set.add(c);
-        else this.set.delete(c);
-        this._sync();
-        return next;
-      }
-      contains(c) {
-        return this.set.has(c);
-      }
-    }
+  // Verify server serves index.html and /ui-sync.mjs module
+  const htmlRes = await fetch(`${srv.baseUrl}/`);
+  assert.equal(htmlRes.status, 200);
+  assert.match(await htmlRes.text(), /from "\.\/ui-sync\.mjs"/);
+  const modRes = await fetch(`${srv.baseUrl}/ui-sync.mjs`);
+  assert.equal(modRes.status, 200);
+  assert.match(modRes.headers.get("content-type"), /text\/javascript/);
 
-    class MockElement {
-      constructor(tag = "div", id = "") {
-        this.tagName = tag.toUpperCase();
-        this.id = id;
-        this._className = "";
-        this.classList = new MockClassList(this);
-        this.children = [];
-        this.dataset = {};
-        this.style = {};
-        this.attributes = {};
-        this._textContent = "";
-        this._innerHTML = "";
-        this.value = "";
-        this.disabled = false;
-        this.onclick = null;
-        this.listeners = {};
-      }
-      get className() {
-        return this._className;
-      }
-      set className(val) {
-        this.classList.setFromString(val);
-      }
-      get textContent() {
-        return this._textContent;
-      }
-      set textContent(val) {
-        this._textContent = String(val ?? "");
-      }
-      get innerHTML() {
-        return this._innerHTML;
-      }
-      set innerHTML(val) {
-        this._innerHTML = String(val ?? "");
-        this.children = [];
-      }
-      appendChild(child) {
-        if (child && child.isFragment) {
-          this.children.push(...child.children);
-        } else if (child) {
-          this.children.push(child);
-        }
-        return child;
-      }
-      setAttribute(k, v) {
-        this.attributes[k] = String(v);
-      }
-      addEventListener(evt, fn) {
-        (this.listeners[evt] ||= []).push(fn);
-      }
-      querySelector(sel) {
-        const cls = sel.startsWith(".") ? sel.slice(1) : null;
-        if (cls) {
-          for (const child of this.children) {
-            if (child.classList.contains(cls)) return child;
-            const nested = child.querySelector(sel);
-            if (nested) return nested;
-          }
-          // Return an ephemeral placeholder for innerHTML-created subelements
-          const placeholder = new MockElement("span");
-          placeholder.className = cls;
-          this.children.push(placeholder);
-          return placeholder;
-        }
-        return null;
-      }
-      showModal() {}
-      close() {}
-    }
+  const state = { cards: [], counts: {}, collection: null, results: null };
+  const toasts = [];
+  let bulkDraft = "";
+  let fetchHandler = (url, init) => fetch(`${srv.baseUrl}${url}`, init);
+  let signalFactory = (ms) => AbortSignal.timeout(ms);
 
-    const ids = [
-      "toast",
-      "stat-legends",
-      "stat-main",
-      "stat-showing",
-      "color-filters",
-      "type-filters",
-      "owned-filters",
-      "card-grid",
-      "search",
-      "tab-binder",
-      "tab-champion",
-      "tab-champion-dot",
-      "view-binder",
-      "view-champion",
-      "results-header",
-      "results-status",
-      "results-title",
-      "results-summary",
-      "results-meta",
-      "results-decklist",
-      "champion-visual",
-      "btn-copy-deck",
-      "btn-toggle-raw",
-      "btn-export-json",
-      "btn-export-txt",
-      "inspect-dialog",
-      "inspect-name",
-      "inspect-img",
-      "inspect-pills",
-      "inspect-text",
-      "inspect-count",
-      "inspect-link",
-      "btn-inspect-close",
-      "inspect-dec",
-      "inspect-inc",
-      "bulk-dialog",
-      "btn-bulk",
-      "btn-bulk-cancel",
-      "btn-bulk-submit",
-      "bulk-text",
-      "bulk-feedback",
-    ];
-    const byId = new Map(ids.map((id) => [id, new MockElement("div", id)]));
-
-    const mockDocument = {
-      hidden: true,
-      getElementById(id) {
-        if (!byId.has(id)) byId.set(id, new MockElement("div", id));
-        return byId.get(id);
-      },
-      createElement(tag) {
-        return new MockElement(tag);
-      },
-      createDocumentFragment() {
-        return {
-          isFragment: true,
-          children: [],
-          appendChild(c) {
-            this.children.push(c);
-            return c;
-          },
-        };
-      },
-      querySelector() {
-        return null;
-      },
-      querySelectorAll(sel) {
-        if (sel === "#card-grid .binder-card") {
-          return byId.get("card-grid").children;
-        }
-        return [];
-      },
-    };
-
-    const intervals = [];
-    const cardsReady = Promise.withResolvers();
-    const startupCalls = [];
-    const context = {
-      AbortSignal,
-      document: mockDocument,
-      CSS: { escape: (s) => String(s) },
-      navigator: { clipboard: { writeText: async () => {} } },
-      URL: { createObjectURL: () => "", revokeObjectURL: () => {} },
-      Blob: class {},
-      setTimeout,
-      clearTimeout,
-      setInterval: (fn) => {
-        intervals.push(fn);
-        return intervals.length;
-      },
-      clearInterval: () => {},
-      console,
-      fetch: async (url, init) => {
-        startupCalls.push(url);
-        if (url === "/api/cards") await cardsReady.promise;
-        // Keep completely offline: stub /api/art instead of hitting netdeck.gg
-        if (String(url).startsWith("/api/art")) {
-          return { ok: true, status: 200, json: async () => ({ urls: {}, count: 0 }) };
-        }
-        return fetch(`${srv.baseUrl}${url}`, init);
-      },
-    };
-
-    const loading = vm.runInNewContext(
-      inlineScript.replace("    inOrder(init)", "globalThis.__testHooks = { state, adjustCard, setTab, refreshResults }; inOrder(init)"),
-      context,
-    );
-    const earlyEdit = context.__testHooks.adjustCard("floor_it", 1);
-    await Promise.resolve();
-    assert.deepEqual(startupCalls, ["/api/cards", "/api/snapshot"]);
-    cardsReady.resolve();
-    await Promise.all([loading, earlyEdit]);
-    assert.equal(byId.get("results-status").textContent, "Stale");
-    await context.__testHooks.adjustCard("floor_it", -1);
-
-    // Initial state: legacy seed report clearly badged as Legacy Report
-    assert.equal(byId.get("results-status").textContent, "Legacy Report");
-    assert.ok(byId.get("champion-visual").children.length > 0);
-    assert.equal(byId.get("btn-copy-deck").disabled, false);
-
-    // Hold an edit open while a bulk write and Champion refresh are requested.
-    const realFetch = context.fetch;
-    const started = Promise.withResolvers();
-    const resume = Promise.withResolvers();
-    const calls = [];
-    context.fetch = async (url, init) => {
-      calls.push(url);
-      if (url === "/api/card") {
-        started.resolve();
-        await resume.promise;
-      }
-      return realFetch(url, init);
-    };
-    const edit = context.__testHooks.adjustCard("floor_it", 1);
-    await started.promise;
-    byId.get("bulk-text").value = "1 Delamain Cab";
-    const bulk = byId.get("btn-bulk-submit").onclick();
-    byId.get("bulk-text").value = "New unsent draft";
-    const refresh = context.__testHooks.refreshResults();
-    await Promise.resolve();
-    assert.deepEqual(calls, ["/api/card"]);
-    resume.resolve();
-    await Promise.all([edit, bulk, refresh]);
-    assert.deepEqual(calls, ["/api/card", "/api/bulk-add", "/api/snapshot"]);
-    assert.equal(byId.get("bulk-text").value, "New unsent draft");
-    context.fetch = realFetch;
-    assert.equal(byId.get("results-status").textContent, "Stale");
-    assert.equal(byId.get("champion-visual").children.length, 0);
-    assert.equal(byId.get("results-decklist").textContent, "");
-    assert.equal(byId.get("btn-copy-deck").disabled, true);
-
-    // A stalled response body must release the queue when its deadline expires.
-    const deadline = new AbortController();
-    context.AbortSignal = { timeout: () => deadline.signal };
-    const reading = Promise.withResolvers();
-    context.fetch = (url, init) => url !== "/api/snapshot" ? realFetch(url, init) : {
-      ok: true,
-      json() {
-        reading.resolve();
-        return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason)));
-      },
-    };
-    const stalled = context.__testHooks.refreshResults();
-    await reading.promise;
-    const queued = context.__testHooks.adjustCard("floor_it", 1);
-    deadline.abort();
-    await Promise.all([stalled, queued]);
-    assert.match(byId.get("toast").textContent, /Could not refresh/);
-    context.AbortSignal = AbortSignal;
-    context.fetch = realFetch;
-
-    // Simulate another client editing the Binder before the tab refresh.
-    const remote = await apiJson(srv.baseUrl, "/api/card", {
-      method: "POST", body: JSON.stringify({ id: "floor_it", count: 19 }),
-    });
-    await context.__testHooks.refreshResults();
-    assert.equal(context.__testHooks.state.counts.floor_it, 19);
-    assert.equal(context.__testHooks.state.collection.sha256, remote.body.collection.sha256);
-
-    // Optimize in background, then switch to Champion tab -> UI refreshes to Current
-    const worker = makeDeterministicWorker();
-    await optimize(srv, worker);
-    await context.__testHooks.setTab("champion");
-    assert.equal(byId.get("results-status").textContent, "Current");
-    assert.ok(byId.get("champion-visual").children.length > 0);
-    assert.equal(byId.get("btn-copy-deck").disabled, false);
-
-    // Bulk add mutation -> UI immediately updates to Stale & hides outdated champion
-    byId.get("bulk-text").value = "1 Delamain Cab";
-    await byId.get("btn-bulk-submit").onclick();
-    assert.equal(byId.get("results-status").textContent, "Stale");
-    assert.equal(byId.get("champion-visual").children.length, 0);
-    assert.equal(byId.get("btn-copy-deck").disabled, true);
-
-    // Clear Legends -> optimize no_viable_trio -> refresh UI -> shows No Viable Trio and empty visual grid
-    const col = (await apiJson(srv.baseUrl, "/api/collection")).body;
-    for (const id of Object.keys(col.collectionLegends)) {
-      await apiJson(srv.baseUrl, "/api/card", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id, count: 0 }),
-      });
-    }
-    await optimize(srv, worker);
-    await context.__testHooks.refreshResults();
-    assert.equal(byId.get("results-status").textContent, "No Viable Trio");
-    assert.equal(byId.get("champion-visual").children.length, 0);
-    assert.equal(byId.get("btn-copy-deck").disabled, true);
-  } finally {
-    await srv.close();
-  }
-});
-
-test("evaluateResultsFreshness rejects inconsistent or incomplete modern reports", () => {
-  const cardsHash = hashJsonData(CARDS);
-  const opponentsHash = hashJsonData(OPPONENTS);
-  const collectionHash = "a".repeat(64);
-  const fingerprint = computeOptimizationFingerprint({
-    optimizerVersion: OPTIMIZER_VERSION,
-    collectionHash,
-    simSettings: TINY_SIM_SETTINGS,
-    cardsHash,
-    opponentsHash,
+  const sync = createSyncController({
+    state,
+    fetchImpl: (url, init) => fetchHandler(url, init),
+    timeoutSignal: (ms) => signalFactory(ms),
+    onToast: (msg) => toasts.push(msg),
+    clearBulkIfUnchanged: (text) => {
+      if (bulkDraft === text) bulkDraft = "";
+    },
   });
 
-  // status: "ok" without champion is unusable/stale
-  const badOk = {
-    status: "ok",
-    collectionHash,
-    fingerprint,
-    optimizerVersion: OPTIMIZER_VERSION,
-    simSettings: TINY_SIM_SETTINGS,
-    cardsHash,
-    opponentsHash,
-    champion: null,
+  // 1. Early edit queues behind slow startup /api/cards
+  const cardsReady = Promise.withResolvers();
+  const startupCalls = [];
+  const baseFetch = fetchHandler;
+  fetchHandler = async (url, init) => {
+    startupCalls.push(url);
+    if (url === "/api/cards") await cardsReady.promise;
+    return baseFetch(url, init);
   };
+  const loading = sync.loadInitial();
+  const earlyEdit = sync.adjustCard("floor_it", 1);
+  await Promise.resolve();
+  assert.deepEqual(startupCalls, ["/api/cards", "/api/snapshot"]);
+  cardsReady.resolve();
+  await Promise.all([loading, earlyEdit]);
+  assert.equal(describeResultsView(state.results).badge, "Stale");
+
+  // Undo restores Legacy Report view
+  fetchHandler = baseFetch;
+  await sync.adjustCard("floor_it", -1);
+  const legacyView = describeResultsView(state.results);
+  assert.equal(legacyView.badge, "Legacy Report");
+  assert.equal(legacyView.hasChampion, true);
+  assert.ok(legacyView.decklistText.length > 0);
+
+  // 2. Held edit serializes bulk write + refresh and preserves modified unsent draft
+  const cardStarted = Promise.withResolvers();
+  const resumeCard = Promise.withResolvers();
+  const calls = [];
+  fetchHandler = async (url, init) => {
+    calls.push(url);
+    if (url === "/api/card") {
+      cardStarted.resolve();
+      await resumeCard.promise;
+    }
+    return baseFetch(url, init);
+  };
+  const edit = sync.adjustCard("floor_it", 1);
+  await cardStarted.promise;
+  bulkDraft = "1 Delamain Cab";
+  const bulk = sync.submitBulk(bulkDraft);
+  bulkDraft = "New unsent draft";
+  const refresh = sync.refreshResults();
+  await Promise.resolve();
+  assert.deepEqual(calls, ["/api/card"]);
+  resumeCard.resolve();
+  await Promise.all([edit, bulk, refresh]);
+  assert.deepEqual(calls, ["/api/card", "/api/bulk-add", "/api/snapshot"]);
+  assert.equal(bulkDraft, "New unsent draft");
+  const staleView = describeResultsView(state.results);
+  assert.equal(staleView.badge, "Stale");
+  assert.equal(staleView.hasChampion, false);
+  assert.equal(staleView.decklistText, "");
+
+  // 3. Delayed refresh cannot overwrite a subsequent edit queued behind it
+  const snapStarted = Promise.withResolvers();
+  const resumeSnap = Promise.withResolvers();
+  fetchHandler = async (url, init) => {
+    if (url === "/api/snapshot") {
+      snapStarted.resolve();
+      await resumeSnap.promise;
+    }
+    return baseFetch(url, init);
+  };
+  const beforeCount = state.counts.floor_it || 0;
+  const slowRefresh = sync.refreshResults();
+  await snapStarted.promise;
+  const editAfterRefresh = sync.adjustCard("floor_it", 1);
+  resumeSnap.resolve();
+  await Promise.all([slowRefresh, editAfterRefresh]);
+  assert.equal(state.counts.floor_it, beforeCount + 1);
+
+  // 4. Stalled/aborted response body releases the queue and reports refresh error
+  const deadline = new AbortController();
+  signalFactory = () => deadline.signal;
+  const reading = Promise.withResolvers();
+  fetchHandler = (url, init) =>
+    url !== "/api/snapshot"
+      ? baseFetch(url, init)
+      : {
+          ok: true,
+          json() {
+            reading.resolve();
+            return new Promise((_, reject) =>
+              init.signal.addEventListener("abort", () => reject(init.signal.reason)),
+            );
+          },
+        };
+  const stalled = sync.refreshResults();
+  await reading.promise;
+  const queuedEdit = sync.adjustCard("floor_it", 1);
+  deadline.abort();
+  await Promise.all([stalled, queuedEdit]);
+  assert.match(toasts.at(-1), /Could not refresh/);
+  assert.equal(state.counts.floor_it, beforeCount + 2);
+  signalFactory = (ms) => AbortSignal.timeout(ms);
+  fetchHandler = baseFetch;
+
+  // 5. External edit is picked up by refreshResults
+  const remote = await apiJson(srv.baseUrl, "/api/card", { id: "floor_it", count: 19 });
+  await sync.refreshResults();
+  assert.equal(state.counts.floor_it, 19);
+  assert.equal(state.collection.sha256, remote.body.collection.sha256);
+
+  // 6. Background optimize -> refresh shows Current; bulk add flips to Stale and clears unchanged draft
+  const worker = makeDeterministicWorker();
+  await optimize(srv, worker);
+  await sync.refreshResults();
+  const currentView = describeResultsView(state.results);
+  assert.equal(currentView.badge, "Current");
+  assert.equal(currentView.hasChampion, true);
+  assert.ok(currentView.decklistText.length > 0);
+
+  bulkDraft = "1 Delamain Cab";
+  await sync.submitBulk(bulkDraft);
+  assert.equal(bulkDraft, "");
+  assert.equal(describeResultsView(state.results).badge, "Stale");
+  assert.equal(describeResultsView(state.results).hasChampion, false);
+
+  // 7. No viable trio -> optimize -> refresh shows No Viable Trio
+  for (const id of Object.keys(state.collection.collectionLegends)) {
+    await apiJson(srv.baseUrl, "/api/card", { id, count: 0 });
+  }
+  await optimize(srv, worker);
+  await sync.refreshResults();
+  const noTrioView = describeResultsView(state.results);
+  assert.equal(noTrioView.badge, "No Viable Trio");
+  assert.equal(noTrioView.hasChampion, false);
+  assert.equal(noTrioView.decklistText, "");
+
+  // 8. Failed /api/card edit rolls back optimistic count and surfaces toast
+  const prevCount = state.counts.floor_it || 0;
+  fetchHandler = async () => ({ ok: false, status: 500, json: async () => ({ error: "boom" }) });
+  await sync.adjustCard("floor_it", 1);
+  assert.equal(state.counts.floor_it || 0, prevCount);
+  assert.match(toasts.at(-1), /boom/);
+});
+
+test("evaluateResultsFreshness rejects inconsistent modern reports", () => {
+  const base = {
+    optimizerVersion: OPTIMIZER_VERSION,
+    collectionHash: "a".repeat(64),
+    simSettings: TINY_SIM_SETTINGS,
+    cardsHash: hashJsonData(CARDS),
+    opponentsHash: hashJsonData(OPPONENTS),
+  };
+  const fingerprint = computeOptimizationFingerprint(base);
+  const ctx = { ...base, collectionLegends: {}, collectionMain: {}, cardById: CARD_BY_ID };
+
+  assert.equal(evaluateResultsFreshness({ ...base, fingerprint, status: "ok", champion: null }, ctx).status, "stale");
   assert.equal(
-    evaluateResultsFreshness(badOk, {
-      collectionHash,
-      optimizerVersion: OPTIMIZER_VERSION,
-      cardsHash,
-      opponentsHash,
-    }).status,
+    evaluateResultsFreshness(
+      { ...base, fingerprint, status: "no_viable_trio", champion: { name: "Oops", legends: ["a", "b", "c"], decklistText: "1 Foo" } },
+      ctx,
+    ).status,
     "stale",
   );
+  // Missing cardById fails closed for both ok and no_viable_trio
   assert.equal(
-    isStoredResultUsableForRun(badOk, {
-      collectionHash,
-      simSettings: TINY_SIM_SETTINGS,
-      optimizerVersion: OPTIMIZER_VERSION,
-      cardsHash,
-      opponentsHash,
-    }),
-    false,
-  );
-
-  // status: "no_viable_trio" that unexpectedly contains a champion is unusable/stale
-  const badNoTrio = {
-    status: "no_viable_trio",
-    collectionHash,
-    fingerprint,
-    optimizerVersion: OPTIMIZER_VERSION,
-    simSettings: TINY_SIM_SETTINGS,
-    cardsHash,
-    opponentsHash,
-    champion: { name: "Oops", legends: ["a", "b", "c"], decklistText: "1 Foo" },
-  };
-  assert.equal(
-    evaluateResultsFreshness(badNoTrio, {
-      trios: [],
-      collectionHash,
-      optimizerVersion: OPTIMIZER_VERSION,
-      cardsHash,
-      opponentsHash,
-    }).status,
+    evaluateResultsFreshness({ ...base, fingerprint, status: "no_viable_trio", champion: null }, { ...ctx, cardById: null }).status,
     "stale",
   );
 });
@@ -1001,10 +732,18 @@ test("CLI exits unsuccessfully after exhausting publication retries", async (t) 
       res.end(JSON.stringify({ sha256: "a".repeat(64) }));
     }
   });
-  await new Promise(resolve => tracker.listen(0, "127.0.0.1", resolve));
+  await new Promise((resolve) => tracker.listen(0, "127.0.0.1", resolve));
   t.after(() => tracker.close());
-  await assert.rejects(promisify(execFile)(process.execPath, [path.join(APP_ROOT, "sim/auto-optimize.mjs")], {
-    env: { ...process.env, TRACKER_URL: `http://127.0.0.1:${tracker.address().port}`, SIM_MAX_ATTEMPTS: "2", SIM_BOT: "medium" },
-  }), { code: 1, stdout: /discarded stale results/ });
+  await assert.rejects(
+    promisify(execFile)(process.execPath, [path.join(APP_ROOT, "sim/auto-optimize.mjs")], {
+      env: {
+        ...process.env,
+        TRACKER_URL: `http://127.0.0.1:${tracker.address().port}`,
+        SIM_MAX_ATTEMPTS: "2",
+        SIM_BOT: "medium",
+      },
+    }),
+    { code: 1, stdout: /discarded stale results/ },
+  );
   assert.equal(attempts, 2);
 });

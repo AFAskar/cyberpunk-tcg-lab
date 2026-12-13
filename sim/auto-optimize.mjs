@@ -4,13 +4,16 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  OPTIMIZER_VERSION, getViableTrios, formatDecklist,
+  OPTIMIZER_VERSION,
   computeOptimizationFingerprint,
+  evaluateResultsFreshness,
+  formatDecklist,
+  getViableTrios,
+  hasViableTrio,
   hashJsonData,
-  isStoredResultUsableForRun,
+  isValidSimSettings,
   normalizePositiveInt,
   normalizeSimSettings,
-  isValidSimSettings,
 } from "../src/freshness.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -174,11 +177,8 @@ export async function runAutoOptimize(options = {}) {
     ]);
     lastCollectionHash = collection.sha256;
 
-    const trios = getViableTrios(
-      collection.collectionLegends || {},
-      collection.collectionMain || {},
-      cardById,
-    );
+    const collectionLegends = collection.collectionLegends || {};
+    const collectionMain = collection.collectionMain || {};
     const fingerprint = computeOptimizationFingerprint({
       optimizerVersion,
       collectionHash: collection.sha256,
@@ -187,16 +187,18 @@ export async function runAutoOptimize(options = {}) {
       opponentsHash,
     });
 
-    const usable = isStoredResultUsableForRun(storedResults, {
+    const freshness = evaluateResultsFreshness(storedResults, {
       collectionHash: collection.sha256,
+      collectionLegends,
+      collectionMain,
+      cardById,
       simSettings,
       optimizerVersion,
       cardsHash,
       opponentsHash,
-      trios, cardById,
     });
 
-    if (!force && usable) {
+    if (!force && freshness.isCurrent) {
       logger.log(
         `[auto-optimize] Stored result is fresh (status=${storedResults.status}, fingerprint=${fingerprint.slice(0, 12)}). Skipping.`,
       );
@@ -209,23 +211,25 @@ export async function runAutoOptimize(options = {}) {
       };
     }
 
-    const reason = force
-      ? "forced"
-      : storedResults?.freshness?.status || (storedResults?.fingerprint ? "fingerprint-mismatch" : "missing-or-legacy");
+    const reason = force ? "forced" : freshness.status;
     logger.log(
       `[auto-optimize] Recomputing (reason=${reason}, collection=${collection.sha256.slice(0, 12)}, fingerprint=${fingerprint.slice(0, 12)})...`,
     );
 
-    if (!trios.length) {
+    const reportMeta = {
+      collectionHash: collection.sha256,
+      fingerprint,
+      optimizerVersion,
+      simSettings,
+      cardsHash,
+      opponentsHash,
+    };
+
+    if (!hasViableTrio(collectionLegends, collectionMain, cardById)) {
       const report = {
         status: "no_viable_trio",
         generatedAt: new Date().toISOString(),
-        collectionHash: collection.sha256,
-        fingerprint,
-        optimizerVersion,
-        simSettings,
-        cardsHash,
-        opponentsHash,
+        ...reportMeta,
         summary:
           "No viable Legend trios with at least 40 matching main-deck cards in the current collection.",
         champion: null,
@@ -250,6 +254,8 @@ export async function runAutoOptimize(options = {}) {
         report,
       };
     }
+
+    const trios = getViableTrios(collectionLegends, collectionMain, cardById);
 
     const rng = mulberry32(parseInt(collection.sha256.slice(0, 8), 16) || 1337);
     const candidates = [];
@@ -369,12 +375,7 @@ export async function runAutoOptimize(options = {}) {
     const report = {
       status: "ok",
       generatedAt: new Date().toISOString(),
-      collectionHash: collection.sha256,
-      fingerprint,
-      optimizerVersion,
-      simSettings,
-      cardsHash,
-      opponentsHash,
+      ...reportMeta,
       summary: `Auto-optimized champion (${champ.trio}, ${champ.main.length} cards): ${(champ.mediumWinRate * 100).toFixed(2)}% ${simSettings.bot} WR (${champ.wins}W-${champ.losses}L across ${champ.games} games vs ${opponents.length} opponents).`,
       champion: {
         name: title,

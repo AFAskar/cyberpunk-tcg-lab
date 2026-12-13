@@ -11,7 +11,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   OPTIMIZER_VERSION,
-  evaluateResultsFreshness, getViableTrios,
+  evaluateResultsFreshness,
   hashJsonData,
 } from "./freshness.mjs";
 
@@ -227,8 +227,9 @@ export function createAppServer(options = {}) {
   function buildResultsPayload(stored, collection) {
     const freshness = evaluateResultsFreshness(stored, {
       collectionHash: collection.sha256,
+      collectionLegends: collection.collectionLegends,
+      collectionMain: collection.collectionMain,
       cardById,
-      trios: getViableTrios(collection.collectionLegends, collection.collectionMain, cardById),
       initialCollectionHash,
       optimizerVersion,
       cardsHash,
@@ -238,7 +239,6 @@ export function createAppServer(options = {}) {
     const status = freshness.status === "current" ? "ok" : freshness.status;
     const payload = { ...stored, status, freshness };
     if (status === "missing") payload.empty = true;
-    if (status === "stale") payload.staleChampionName = stored?.champion?.name || null;
     if (status !== "ok" && status !== "legacy") {
       payload.champion = null;
       payload.topDecks = [];
@@ -393,6 +393,7 @@ export function createAppServer(options = {}) {
   }
 
   const indexHtml = readFileSync(path.join(publicDir, "index.html"), "utf8");
+  const uiSyncJs = readFileSync(path.join(publicDir, "ui-sync.mjs"), "utf8");
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -406,6 +407,14 @@ export function createAppServer(options = {}) {
       if (req.method === "GET" && (pathname === "/" || pathname === "/index.html")) {
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         return res.end(indexHtml);
+      }
+
+      if (req.method === "GET" && pathname === "/ui-sync.mjs") {
+        res.writeHead(200, {
+          "Content-Type": "text/javascript; charset=utf-8",
+          "Cache-Control": "no-cache",
+        });
+        return res.end(uiSyncJs);
       }
 
       if (req.method === "GET" && pathname === "/api/cards") {

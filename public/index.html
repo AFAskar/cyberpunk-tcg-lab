@@ -687,7 +687,9 @@
 
   <div class="toast" id="toast"></div>
 
-  <script>
+  <script type="module">
+    import { createSyncController, describeResultsView } from "./ui-sync.mjs";
+
     const state = {
       cards: [],
       cardById: new Map(),
@@ -852,69 +854,29 @@
       }
     }
 
-    // Apply requests in user order so an older refresh cannot replace a newer edit.
-    let pending = Promise.resolve();
-    function inOrder(operation) {
-      const result = pending.then(operation);
-      pending = result.catch(() => {});
-      return result;
-    }
-
-    async function readJson(url) {
-      const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      return res.json();
-    }
-
-    function refreshResults() {
-      return inOrder(async () => {
-        try {
-          applyCollection(await readJson("/api/snapshot"));
+    const sync = createSyncController({
+      state,
+      onCardsLoaded: buildCardIndexes,
+      onResults: renderResults,
+      onCardsChanged: renderCards,
+      onCardUpdated(id, { optimistic }) {
+        if (state.owned !== "All") {
           renderCards();
-        } catch {
-          showToast("Could not refresh the collection and results. Please try again.");
-        }
-      });
-    }
-
-    function applyCollection(data) {
-      state.collection = data.collection;
-      state.counts = { ...data.collection.counts };
-      state.results = data.results;
-      renderResults();
-    }
-
-    function adjustCard(id, delta) {
-      return inOrder(() => updateCard(id, delta));
-    }
-
-    async function updateCard(id, delta) {
-      const prev = state.counts[id] || 0;
-      const next = Math.max(0, Math.min(99, prev + delta));
-      if (next === prev) return;
-      state.counts[id] = next;
-      if (state.owned !== "All") renderCards();
-      else updateCardElement(id);
-      try {
-        const res = await fetch("/api/card", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ id, delta }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || "Update failed");
-        applyCollection(data);
-        if (state.owned !== "All") renderCards();
-        else {
+        } else {
           updateCardElement(id);
-          updateStats(document.querySelectorAll("#card-grid .binder-card").length);
+          if (!optimistic) updateStats(document.querySelectorAll("#card-grid .binder-card").length);
         }
-      } catch (err) {
-        state.counts[id] = prev;
-        renderCards();
-        showToast("Error: " + err.message);
-      }
-    }
+      },
+      onToast: showToast,
+      onBulkFeedback(msg) {
+        document.getElementById("bulk-feedback").textContent = msg;
+      },
+      clearBulkIfUnchanged(text) {
+        const draft = document.getElementById("bulk-text");
+        if (draft.value === text) draft.value = "";
+      },
+    });
+    const adjustCard = (id, delta) => sync.adjustCard(id, delta);
 
     const inspectDialog = document.getElementById("inspect-dialog");
 
@@ -1069,19 +1031,8 @@
       return sections;
     }
 
-    function getResultsStatus(r) {
-      if (r?.freshness?.status) return r.freshness.status;
-      if (!r || r.empty) return "missing";
-      if (r.status === "no_viable_trio") return "no_viable_trio";
-      if (r.status === "stale") return "stale";
-      if (r.champion) return "legacy";
-      return "missing";
-    }
-
     function renderResults() {
-      const r = state.results;
-      const status = getResultsStatus(r);
-      const statusClass = `status-${status.replace(/_/g, "-")}`;
+      const view = describeResultsView(state.results);
       const container = document.getElementById("champion-visual");
       const headerEl = document.getElementById("results-header");
       const badgeEl = document.getElementById("results-status");
@@ -1096,77 +1047,23 @@
       container.innerHTML = "";
       decklistEl.classList.remove("open");
       toggleBtn.textContent = "Show Text";
-      headerEl.className = `champ-header ${statusClass}`;
-      badgeEl.className = `status-badge ${statusClass}`;
-      tabDot.className = `tab-dot ${statusClass}`;
+      headerEl.className = `champ-header ${view.statusClass}`;
+      badgeEl.className = `status-badge ${view.statusClass}`;
+      tabDot.className = `tab-dot ${view.statusClass}`;
+      badgeEl.textContent = view.badge;
+      tabDot.title = view.tabTitle;
+      titleEl.textContent = view.title;
+      summaryEl.textContent = view.summary;
+      metaEl.textContent = view.meta;
+      decklistEl.textContent = view.decklistText;
 
-      const hasRenderableChampion =
-        (status === "current" || status === "legacy") && Boolean(r?.champion?.decklistText);
-      copyBtn.style.display = hasRenderableChampion ? "" : "none";
-      toggleBtn.style.display = hasRenderableChampion ? "" : "none";
-      copyBtn.disabled = !hasRenderableChampion;
-      toggleBtn.disabled = !hasRenderableChampion;
+      copyBtn.style.display = view.hasChampion ? "" : "none";
+      toggleBtn.style.display = view.hasChampion ? "" : "none";
+      copyBtn.disabled = !view.hasChampion;
+      toggleBtn.disabled = !view.hasChampion;
+      if (!view.hasChampion) return;
 
-      if (status === "stale") {
-        badgeEl.textContent = "Stale";
-        tabDot.title = "Champion deck is stale";
-        titleEl.textContent = "Champion Deck Out of Date";
-        summaryEl.textContent =
-          r?.freshness?.reason || "The saved recommendation is out of date.";
-        metaEl.textContent =
-          "Re-run the optimizer to generate an up-to-date deck.";
-        decklistEl.textContent = "";
-        return;
-      }
-
-      if (status === "no_viable_trio") {
-        badgeEl.textContent = "No Viable Trio";
-        tabDot.title = "No viable Legend trio";
-        titleEl.textContent = "No Viable Deck Available";
-        summaryEl.textContent =
-          r?.summary ||
-          r?.freshness?.reason ||
-          "No viable Legend trios with at least 40 matching main-deck cards in the current collection.";
-        metaEl.textContent =
-          "Add at least 3 Legends and 40 matching-color main-deck cards (max 3 copies per card), then re-run the optimizer.";
-        decklistEl.textContent = "";
-        return;
-      }
-
-      if (!hasRenderableChampion) {
-        badgeEl.textContent = "No Results";
-        tabDot.title = "";
-        titleEl.textContent = "No Optimization Results Yet";
-        summaryEl.textContent =
-          r?.freshness?.reason || "No optimization results available yet.";
-        metaEl.textContent =
-          "Run the optimizer once your collection has at least 3 Legends and 40 matching main-deck cards.";
-        decklistEl.textContent = "";
-        return;
-      }
-
-      if (status === "legacy") {
-        badgeEl.textContent = "Legacy Report";
-        tabDot.title = "Legacy report (pending optimization)";
-        titleEl.textContent = `Legacy Report — ${r.champion.name || "Previous Deck"}`;
-        summaryEl.textContent = r.summary || `Updated ${r.generatedAt || ""}`;
-        metaEl.textContent =
-          r?.freshness?.reason ||
-          "Legacy report from before optimizer fingerprinting; waiting for a fresh optimization run.";
-      } else {
-        badgeEl.textContent = "Current";
-        tabDot.title = "Champion deck is up to date";
-        titleEl.textContent = `🏆 ${r.champion.name || "Latest Recommended Deck"}`;
-        summaryEl.textContent = r.summary || `Updated ${r.generatedAt || ""}`;
-        const metaParts = [];
-        if (r.simSettings?.bot) metaParts.push(`Bot: ${r.simSettings.bot}`);
-        if (r.generatedAt) metaParts.push(`Updated: ${new Date(r.generatedAt).toLocaleString()}`);
-        metaEl.textContent = metaParts.join(" · ");
-      }
-
-      decklistEl.textContent = r.champion.decklistText || "";
-
-      const sections = parseDecklistSections(r.champion.decklistText || "");
+      const sections = parseDecklistSections(view.decklistText);
       for (const sec of sections) {
         const heading = document.createElement("div");
         heading.className = "champ-section-title";
@@ -1221,7 +1118,7 @@
       document.getElementById("view-binder").classList.toggle("active", tab === "binder");
       document.getElementById("view-champion").classList.toggle("active", tab === "champion");
       if (tab === "champion") {
-        return refreshResults();
+        return sync.refreshResults();
       }
     }
 
@@ -1250,11 +1147,9 @@
     };
 
     document.getElementById("btn-copy-deck").onclick = async () => {
-      const status = getResultsStatus(state.results);
-      if (status !== "current" && status !== "legacy") return;
-      const txt = state.results?.champion?.decklistText || "";
-      if (!txt) return;
-      await navigator.clipboard.writeText(txt);
+      const view = describeResultsView(state.results);
+      if (!view.hasChampion) return;
+      await navigator.clipboard.writeText(view.decklistText);
       showToast("Champion decklist copied!");
     };
 
@@ -1281,60 +1176,23 @@
       bulkDialog.showModal();
     };
     document.getElementById("btn-bulk-cancel").onclick = () => bulkDialog.close();
-    document.getElementById("btn-bulk-submit").onclick = () => {
-      const text = document.getElementById("bulk-text").value;
-      return inOrder(() => submitBulk(text));
-    };
+    document.getElementById("btn-bulk-submit").onclick = () =>
+      sync.submitBulk(document.getElementById("bulk-text").value);
 
-    async function submitBulk(text) {
-      try {
-        const res = await fetch("/api/bulk-add", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text }),
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          document.getElementById("bulk-feedback").textContent = "Error: " + (data.error || "Failed");
-          return;
-        }
-        applyCollection(data);
-        renderCards();
-        const msg = `Added ${data.addedCount} cards (${data.matched.length} lines matched, ${data.unmatched.length} unmatched).`;
-        document.getElementById("bulk-feedback").textContent =
-          data.unmatched.length ? `${msg} Unmatched: ${data.unmatched.join(", ")}` : msg;
-        if (data.unmatched.length === 0) {
-          const draft = document.getElementById("bulk-text");
-          if (draft.value === text) draft.value = "";
-          showToast(msg);
-        }
-      } catch (err) {
-        document.getElementById("bulk-feedback").textContent = "Error: " + (err?.message || "Failed");
-      }
-    };
+    renderFilterRow("color-filters", COLORS, "color");
+    renderFilterRow("type-filters", TYPES, "type");
+    renderFilterRow("owned-filters", OWNED, "owned");
 
-    async function init() {
-      renderFilterRow("color-filters", COLORS, "color");
-      renderFilterRow("type-filters", TYPES, "type");
-      renderFilterRow("owned-filters", OWNED, "owned");
-
-      const [cardsRes, snapshot] = await Promise.all([
-        readJson("/api/cards"),
-        readJson("/api/snapshot"),
-      ]);
-      state.cards = cardsRes.cards || [];
-      buildCardIndexes(state.cards);
-      applyCollection(snapshot);
-      renderCards();
-
-      // Load live signed card art URLs and quietly refresh every 4 minutes
-      void fetchArt(false);
-      setInterval(() => {
-        if (!document.hidden) fetchArt(false);
-      }, 4 * 60 * 1000);
-    }
-
-    inOrder(init).catch(() => showToast("Could not load the collection. Please reload."));
+    sync
+      .loadInitial()
+      .then(() => {
+        // Load live signed card art URLs and quietly refresh every 4 minutes
+        void fetchArt(false);
+        setInterval(() => {
+          if (!document.hidden) fetchArt(false);
+        }, 4 * 60 * 1000);
+      })
+      .catch(() => showToast("Could not load the collection. Please reload."));
   </script>
 </body>
 </html>
