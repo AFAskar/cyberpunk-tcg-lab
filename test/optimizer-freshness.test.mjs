@@ -20,6 +20,7 @@ import {
   buildTrioPool,
   computeOptimizationFingerprint,
   evaluateResultsFreshness,
+  formatDecklist,
   getViableTrios,
   hasViableTrio,
   hashJsonData,
@@ -253,9 +254,14 @@ test("legacy seed upgrades on optimize, ignores last-sim-hash.txt, validates dec
       r.champion.legends = [null, null, null];
       r.champion.decklistText = "garbage";
     },
+    ({ champion }) => {
+      champion.name = "Test\n99 Delamain Cab";
+      champion.decklistText = formatDecklist(champion.name, champion.legends, champion.main, CARD_BY_ID);
+    },
   ]) {
     const tampered = structuredClone(afterRun1);
     mutate(tampered);
+    assert.equal((await apiJson(srv.baseUrl, "/api/results", tampered)).status, 422);
     writeFileSync(srv.resultsFile, JSON.stringify(tampered));
     assert.equal((await apiJson(srv.baseUrl, "/api/results")).body.status, "stale");
   }
@@ -687,6 +693,33 @@ test("UI sync controller serializes startup, edits, bulk drafts, delayed refresh
   await sync.adjustCard("floor_it", 1);
   assert.equal(state.counts.floor_it || 0, prevCount);
   assert.match(toasts.at(-1), /boom/);
+});
+
+test("lost write responses reconcile counts before the next edit without replaying writes", async (t) => {
+  const srv = await startTempServer(t);
+  const state = {}, messages = [], writes = [];
+  let visible;
+  const sync = createSyncController({
+    state,
+    onCardsChanged: () => { visible = { ...state.counts }; },
+    onBulkFeedback: msg => messages.push(msg),
+    onToast: msg => messages.push(msg),
+    async fetchImpl(url, init) {
+      const res = await fetch(srv.baseUrl + url, init);
+      if (init.method !== "POST") return res;
+      writes.push(url);
+      await res.body.cancel();
+      throw new Error("Response lost");
+    },
+  });
+  await sync.loadInitial();
+  const before = { ...state.counts };
+  await Promise.all([sync.adjustCard("floor_it", 1), sync.submitBulk("1 Delamain Cab")]);
+  assert.deepEqual(writes, ["/api/card", "/api/bulk-add"]);
+  assert.equal(visible.floor_it, (before.floor_it || 0) + 1);
+  assert.equal(visible.delamain_cab, (before.delamain_cab || 0) + 1);
+  assert.equal(state.results.status, "stale");
+  assert.equal(messages.filter(m => m.includes("before retrying")).length, 2);
 });
 
 test("evaluateResultsFreshness rejects inconsistent modern reports", () => {

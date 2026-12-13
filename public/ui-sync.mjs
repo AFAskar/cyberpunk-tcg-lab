@@ -95,6 +95,21 @@ export function createSyncController({
     onResults();
   }
 
+  // A lost acknowledgement can follow a successful commit. Read back once,
+  // inside the same queue slot, without replaying a non-idempotent addition.
+  async function recoverWrite(error, notify) {
+    try {
+      applySnapshot(await request("/api/snapshot"));
+      notify(error.message + ". Collection refreshed. Check counts before retrying.");
+    } catch {
+      state.counts = { ...state.collection?.counts };
+      state.results = null;
+      onResults();
+      notify(error.message + ". Update unconfirmed. Reload before retrying.");
+    }
+    onCardsChanged();
+  }
+
   return {
     loadInitial: () =>
       inOrder(async () => {
@@ -125,13 +140,14 @@ export function createSyncController({
         onCardUpdated(id, { optimistic: true });
         try {
           const data = await request("/api/card", { id, delta });
+          const counts = data.collection.counts;
+          const otherChanges = Object.keys({ ...counts, ...state.counts })
+            .some(key => key !== id && counts[key] !== state.counts[key]);
           applySnapshot(data);
-          onCardUpdated(id, { optimistic: false });
+          if (otherChanges) onCardsChanged();
+          else onCardUpdated(id, { optimistic: false });
         } catch (err) {
-          if (prev > 0) state.counts[id] = prev;
-          else delete state.counts[id];
-          onCardsChanged();
-          onToast("Error: " + err.message);
+          await recoverWrite(err, onToast);
         }
       }),
 
@@ -148,7 +164,7 @@ export function createSyncController({
             onToast(msg);
           }
         } catch (err) {
-          onBulkFeedback("Error: " + (err?.message || "Failed"));
+          await recoverWrite(err, onBulkFeedback);
         }
       }),
   };

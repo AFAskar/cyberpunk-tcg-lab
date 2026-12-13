@@ -145,7 +145,7 @@ export function formatDecklist(title, legends, main, cardById) {
     }
   }
   for (const list of Object.values(groups)) {
-    list.sort((a, b) => a.cost - b.cost || a.name.localeCompare(b.name));
+    list.sort((a, b) => a.cost - b.cost || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   }
   const lines = [`# ${title}`, "", `// Legends (${legends.length})`];
   for (const id of legends) lines.push(`1 ${cardById.get(id)?.displayName || id}`);
@@ -168,7 +168,7 @@ function hasBasicChampionShape(champion) {
 function isValidChampionForCollection(champion, { collectionLegends, collectionMain, cardById }) {
   if (
     !hasBasicChampionShape(champion) || !cardById ||
-    typeof champion.name !== "string" || !champion.name.trim() ||
+    typeof champion.name !== "string" || !champion.name.trim() || /[\r\n\u2028\u2029]/.test(champion.name) ||
     !Array.isArray(champion.main) || champion.main.length !== 40
   ) {
     return false;
