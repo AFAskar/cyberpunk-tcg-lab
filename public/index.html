@@ -75,7 +75,20 @@
       font-size: 0.84rem;
       font-weight: 700;
       cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
     }
+    .tab-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      display: none;
+    }
+    .tab-dot.status-current { display: inline-block; background: var(--green); }
+    .tab-dot.status-legacy { display: inline-block; background: var(--yellow); }
+    .tab-dot.status-stale { display: inline-block; background: var(--red); }
+    .tab-dot.status-no-viable-trio { display: inline-block; background: var(--magenta); }
     .tab-btn.active {
       background: var(--surface-2);
       color: var(--cyan);
@@ -317,9 +330,20 @@
       padding: 14px 16px;
       margin-bottom: 16px;
     }
+    .champ-header.status-current { border-color: rgba(5, 255, 161, 0.45); }
+    .champ-header.status-legacy { border-color: rgba(252, 238, 9, 0.45); }
+    .champ-header.status-stale { border-color: rgba(255, 56, 100, 0.55); }
+    .champ-header.status-no-viable-trio { border-color: rgba(255, 42, 109, 0.55); }
+    .champ-header.status-missing { border-color: var(--border); }
     .champ-top {
       display: flex;
       justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .champ-title-wrap {
+      display: flex;
       align-items: center;
       gap: 10px;
       flex-wrap: wrap;
@@ -331,12 +355,52 @@
       text-transform: uppercase;
       letter-spacing: 0.05em;
     }
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 800;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--muted);
+    }
+    .status-badge.status-current {
+      border-color: rgba(5, 255, 161, 0.55);
+      background: rgba(5, 255, 161, 0.12);
+      color: var(--green);
+    }
+    .status-badge.status-legacy {
+      border-color: rgba(252, 238, 9, 0.55);
+      background: rgba(252, 238, 9, 0.12);
+      color: var(--yellow);
+    }
+    .status-badge.status-stale {
+      border-color: rgba(255, 56, 100, 0.6);
+      background: rgba(255, 56, 100, 0.14);
+      color: var(--red);
+    }
+    .status-badge.status-no-viable-trio {
+      border-color: rgba(255, 42, 109, 0.6);
+      background: rgba(255, 42, 109, 0.14);
+      color: var(--magenta);
+    }
     .champ-summary {
       font-size: 0.86rem;
       color: var(--text);
       margin: 8px 0 0;
       line-height: 1.45;
     }
+    .champ-meta {
+      font-size: 0.78rem;
+      color: var(--muted);
+      margin: 6px 0 0;
+      line-height: 1.4;
+    }
+    .champ-meta:empty { display: none; }
     .champ-section-title {
       font-size: 0.82rem;
       font-weight: 800;
@@ -537,7 +601,7 @@
         <h1>⚡ Cyberpunk TCG Lab</h1>
         <div class="tabs" role="tablist">
           <button class="tab-btn active" id="tab-binder" role="tab" aria-selected="true">Binder</button>
-          <button class="tab-btn" id="tab-champion" role="tab" aria-selected="false">🏆 Champion Deck</button>
+          <button class="tab-btn" id="tab-champion" role="tab" aria-selected="false">🏆 Champion Deck <span class="tab-dot" id="tab-champion-dot" aria-hidden="true"></span></button>
         </div>
         <div class="stats">
           <span class="pill">Legends: <strong id="stat-legends">0</strong></span>
@@ -565,15 +629,19 @@
     </section>
 
     <section class="view" id="view-champion">
-      <div class="champ-header">
+      <div class="champ-header" id="results-header">
         <div class="champ-top">
-          <div class="champ-title" id="results-title">🏆 Latest Recommended Deck</div>
+          <div class="champ-title-wrap">
+            <div class="champ-title" id="results-title">🏆 Latest Recommended Deck</div>
+            <span class="status-badge" id="results-status">No Results</span>
+          </div>
           <div class="actions">
             <button id="btn-copy-deck">Copy Decklist</button>
             <button id="btn-toggle-raw">Show Text</button>
           </div>
         </div>
         <p class="champ-summary" id="results-summary">No tournament results available yet.</p>
+        <p class="champ-meta" id="results-meta"></p>
         <pre class="decklist" id="results-decklist"></pre>
       </div>
       <div id="champion-visual"></div>
@@ -619,7 +687,9 @@
 
   <div class="toast" id="toast"></div>
 
-  <script>
+  <script type="module">
+    import { createSyncController, describeResultsView } from "./ui-sync.mjs";
+
     const state = {
       cards: [],
       cardById: new Map(),
@@ -635,6 +705,7 @@
       tab: "binder",
       inspectId: null,
       artRefreshPromise: null,
+
     };
 
     const COLORS = ["All", "Blue", "Yellow", "Green", "Red"];
@@ -783,34 +854,29 @@
       }
     }
 
-    async function adjustCard(id, delta) {
-      const prev = state.counts[id] || 0;
-      const next = Math.max(0, Math.min(99, prev + delta));
-      if (next === prev) return;
-      state.counts[id] = next;
-      if (state.owned !== "All") renderCards();
-      else updateCardElement(id);
-      try {
-        const res = await fetch("/api/card", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ id, delta }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || "Update failed");
-        state.collection = data.collection;
-        state.counts = { ...data.collection.counts };
-        if (state.owned !== "All") renderCards();
-        else {
+    const sync = createSyncController({
+      state,
+      onCardsLoaded: buildCardIndexes,
+      onResults: renderResults,
+      onCardsChanged: renderCards,
+      onCardUpdated(id, { optimistic }) {
+        if (state.owned !== "All") {
+          renderCards();
+        } else {
           updateCardElement(id);
-          updateStats(document.querySelectorAll("#card-grid .binder-card").length);
+          if (!optimistic) updateStats(document.querySelectorAll("#card-grid .binder-card").length);
         }
-      } catch (err) {
-        state.counts[id] = prev;
-        renderCards();
-        showToast("Error: " + err.message);
-      }
-    }
+      },
+      onToast: showToast,
+      onBulkFeedback(msg) {
+        document.getElementById("bulk-feedback").textContent = msg;
+      },
+      clearBulkIfUnchanged(text) {
+        const draft = document.getElementById("bulk-text");
+        if (draft.value === text) draft.value = "";
+      },
+    });
+    const adjustCard = (id, delta) => sync.adjustCard(id, delta);
 
     const inspectDialog = document.getElementById("inspect-dialog");
 
@@ -966,24 +1032,38 @@
     }
 
     function renderResults() {
-      const r = state.results;
+      const view = describeResultsView(state.results);
       const container = document.getElementById("champion-visual");
+      const headerEl = document.getElementById("results-header");
+      const badgeEl = document.getElementById("results-status");
+      const titleEl = document.getElementById("results-title");
+      const summaryEl = document.getElementById("results-summary");
+      const metaEl = document.getElementById("results-meta");
+      const decklistEl = document.getElementById("results-decklist");
+      const copyBtn = document.getElementById("btn-copy-deck");
+      const toggleBtn = document.getElementById("btn-toggle-raw");
+      const tabDot = document.getElementById("tab-champion-dot");
+
       container.innerHTML = "";
-      if (!r || r.empty || !r.champion) {
-        document.getElementById("results-title").textContent = "🏆 Latest Recommended Deck";
-        document.getElementById("results-summary").textContent = "No tournament results available yet.";
-        document.getElementById("results-decklist").textContent = "";
-        return;
-      }
+      decklistEl.classList.remove("open");
+      toggleBtn.textContent = "Show Text";
+      headerEl.className = `champ-header ${view.statusClass}`;
+      badgeEl.className = `status-badge ${view.statusClass}`;
+      tabDot.className = `tab-dot ${view.statusClass}`;
+      badgeEl.textContent = view.badge;
+      tabDot.title = view.tabTitle;
+      titleEl.textContent = view.title;
+      summaryEl.textContent = view.summary;
+      metaEl.textContent = view.meta;
+      decklistEl.textContent = view.decklistText;
 
-      document.getElementById("results-title").textContent =
-        `🏆 ${r.champion.name || "Latest Recommended Deck"}`;
-      document.getElementById("results-summary").textContent =
-        r.summary || `Updated ${r.generatedAt || ""}`;
-      document.getElementById("results-decklist").textContent =
-        r.champion.decklistText || "";
+      copyBtn.style.display = view.hasChampion ? "" : "none";
+      toggleBtn.style.display = view.hasChampion ? "" : "none";
+      copyBtn.disabled = !view.hasChampion;
+      toggleBtn.disabled = !view.hasChampion;
+      if (!view.hasChampion) return;
 
-      const sections = parseDecklistSections(r.champion.decklistText || "");
+      const sections = parseDecklistSections(view.decklistText);
       for (const sec of sections) {
         const heading = document.createElement("div");
         heading.className = "champ-section-title";
@@ -1037,6 +1117,9 @@
       document.getElementById("tab-champion").setAttribute("aria-selected", String(tab === "champion"));
       document.getElementById("view-binder").classList.toggle("active", tab === "binder");
       document.getElementById("view-champion").classList.toggle("active", tab === "champion");
+      if (tab === "champion") {
+        return sync.refreshResults();
+      }
     }
 
     document.getElementById("tab-binder").onclick = () => setTab("binder");
@@ -1064,9 +1147,9 @@
     };
 
     document.getElementById("btn-copy-deck").onclick = async () => {
-      const txt = state.results?.champion?.decklistText || "";
-      if (!txt) return;
-      await navigator.clipboard.writeText(txt);
+      const view = describeResultsView(state.results);
+      if (!view.hasChampion) return;
+      await navigator.clipboard.writeText(view.decklistText);
       showToast("Champion decklist copied!");
     };
 
@@ -1093,56 +1176,23 @@
       bulkDialog.showModal();
     };
     document.getElementById("btn-bulk-cancel").onclick = () => bulkDialog.close();
-    document.getElementById("btn-bulk-submit").onclick = async () => {
-      const text = document.getElementById("bulk-text").value;
-      const res = await fetch("/api/bulk-add", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        document.getElementById("bulk-feedback").textContent = "Error: " + (data.error || "Failed");
-        return;
-      }
-      state.collection = data.collection;
-      state.counts = { ...data.collection.counts };
-      renderCards();
-      const msg = `Added ${data.addedCount} cards (${data.matched.length} lines matched, ${data.unmatched.length} unmatched).`;
-      document.getElementById("bulk-feedback").textContent =
-        data.unmatched.length ? `${msg} Unmatched: ${data.unmatched.join(", ")}` : msg;
-      if (data.unmatched.length === 0) {
-        document.getElementById("bulk-text").value = "";
-        showToast(msg);
-      }
-    };
+    document.getElementById("btn-bulk-submit").onclick = () =>
+      sync.submitBulk(document.getElementById("bulk-text").value);
 
-    async function init() {
-      renderFilterRow("color-filters", COLORS, "color");
-      renderFilterRow("type-filters", TYPES, "type");
-      renderFilterRow("owned-filters", OWNED, "owned");
+    renderFilterRow("color-filters", COLORS, "color");
+    renderFilterRow("type-filters", TYPES, "type");
+    renderFilterRow("owned-filters", OWNED, "owned");
 
-      const [cardsRes, colRes, resRes] = await Promise.all([
-        fetch("/api/cards").then((r) => r.json()),
-        fetch("/api/collection").then((r) => r.json()),
-        fetch("/api/results").then((r) => r.json()),
-      ]);
-      state.cards = cardsRes.cards || [];
-      buildCardIndexes(state.cards);
-      state.collection = colRes;
-      state.counts = { ...(colRes.counts || {}) };
-      state.results = resRes;
-      renderResults();
-      renderCards();
-
-      // Load live signed card art URLs and quietly refresh every 4 minutes
-      await fetchArt(false);
-      setInterval(() => {
-        if (!document.hidden) fetchArt(false);
-      }, 4 * 60 * 1000);
-    }
-
-    init();
+    sync
+      .loadInitial()
+      .then(() => {
+        // Load live signed card art URLs and quietly refresh every 4 minutes
+        void fetchArt(false);
+        setInterval(() => {
+          if (!document.hidden) fetchArt(false);
+        }, 4 * 60 * 1000);
+      })
+      .catch(() => showToast("Could not load the collection. Please reload."));
   </script>
 </body>
 </html>

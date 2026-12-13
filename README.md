@@ -5,7 +5,7 @@ Collection tracker and automated deck optimizer for the Cyberpunk Trading Card G
 ## Features
 
 - **150-Card Catalog & Collection Tracker:** Mobile-first dark UI with instant search, color/type/owned filters, tap-friendly `−`/`+` counters, bulk booster pull paste (`3 Delamain Cab` / Choom.gg format), and JSON/TXT export.
-- **Automated Deck Optimizer:** Runs `sim/auto-optimize.mjs` against `sim/fleet-worker.mjs` and `sim/opponents-11.json` whenever the collection SHA-256 changes, posting the updated champion decklist back to the web UI.
+- **Automated Deck Optimizer:** Runs `sim/auto-optimize.mjs` against `sim/fleet-worker.mjs` and `sim/opponents-11.json` whenever the stored `/api/results` report is missing, legacy, or does not match the current collection, simulation settings, cards, opponents, or optimizer version, posting the updated result back to the web UI.
 - **Single Multi-Arch Container:** Published to `ghcr.io/afaskar/cyberpunk-tcg-lab` (`linux/amd64`, `linux/arm64`).
 
 ## Local Development
@@ -29,14 +29,14 @@ Open `http://localhost:3000`.
 ## Scheduled Optimizer
 
 ```bash
-TRACKER_URL=http://127.0.0.1:3000 DATA_DIR=./tmp-data node sim/auto-optimize.mjs --force
+TRACKER_URL=http://127.0.0.1:3000 node sim/auto-optimize.mjs --force
 ```
 
 Environment variables:
 - `TRACKER_URL`: Base URL of the tracker service
-- `DATA_DIR`: Directory for `last-sim-hash.txt`
+- `FORCE`: Set `FORCE=1` (or pass `--force`) to recompute even when the stored result is already fresh
 - `SIM_BOT`: Bot tier (`medium`, `hard-main`, default `medium`)
-- `SIM_THREADS`: Worker threads (default up to 4)
+- `SIM_THREADS`: Worker threads (default up to 4; does not affect freshness fingerprint)
 - `SIM_POPULATION`: Evolutionary population per trio (default `12`)
 - `SIM_GENERATIONS`: Generations per trio (default `4`)
 - `SIM_GAMES_PER_OPP`: Games per opponent per generation (default `4`)
