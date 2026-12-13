@@ -75,10 +75,17 @@ export function createSyncController({
     return result;
   }
 
-  async function readJson(url) {
-    const res = await fetchImpl(url, { signal: timeoutSignal(8000) });
-    if (!res.ok) throw new Error("HTTP " + res.status);
-    return res.json();
+  async function request(url, body) {
+    const options = { signal: timeoutSignal(8000) };
+    if (body) {
+      options.method = "POST";
+      options.headers = { "Content-Type": "application/json" };
+      options.body = JSON.stringify(body);
+    }
+    const res = await fetchImpl(url, options);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+    return data;
   }
 
   function applySnapshot(data) {
@@ -91,7 +98,7 @@ export function createSyncController({
   return {
     loadInitial: () =>
       inOrder(async () => {
-        const [cardsRes, snapshot] = await Promise.all([readJson("/api/cards"), readJson("/api/snapshot")]);
+        const [cardsRes, snapshot] = await Promise.all([request("/api/cards"), request("/api/snapshot")]);
         state.cards = cardsRes.cards || [];
         onCardsLoaded(state.cards);
         applySnapshot(snapshot);
@@ -101,7 +108,7 @@ export function createSyncController({
     refreshResults: () =>
       inOrder(async () => {
         try {
-          applySnapshot(await readJson("/api/snapshot"));
+          applySnapshot(await request("/api/snapshot"));
           onCardsChanged();
         } catch {
           onToast("Could not refresh the collection and results. Please try again.");
@@ -117,13 +124,7 @@ export function createSyncController({
         else delete state.counts[id];
         onCardUpdated(id, { optimistic: true });
         try {
-          const res = await fetchImpl("/api/card", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ id, delta }),
-          });
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || "Update failed");
+          const data = await request("/api/card", { id, delta });
           applySnapshot(data);
           onCardUpdated(id, { optimistic: false });
         } catch (err) {
@@ -137,16 +138,7 @@ export function createSyncController({
     submitBulk: (text) =>
       inOrder(async () => {
         try {
-          const res = await fetchImpl("/api/bulk-add", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ text }),
-          });
-          const data = await res.json();
-          if (!res.ok) {
-            onBulkFeedback("Error: " + (data.error || "Failed"));
-            return;
-          }
+          const data = await request("/api/bulk-add", { text });
           applySnapshot(data);
           onCardsChanged();
           const msg = `Added ${data.addedCount} cards (${data.matched.length} lines matched, ${data.unmatched.length} unmatched).`;

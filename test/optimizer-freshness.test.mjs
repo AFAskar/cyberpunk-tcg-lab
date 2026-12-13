@@ -616,7 +616,7 @@ test("UI sync controller serializes startup, edits, bulk drafts, delayed refresh
 
   // 4. Stalled/aborted response body releases the queue and reports refresh error
   const deadline = new AbortController();
-  signalFactory = () => deadline.signal;
+  signalFactory = (ms) => deadline.signal.aborted ? AbortSignal.timeout(ms) : deadline.signal;
   const reading = Promise.withResolvers();
   fetchHandler = (url, init) =>
     url !== "/api/snapshot"
@@ -638,6 +638,15 @@ test("UI sync controller serializes startup, edits, bulk drafts, delayed refresh
   assert.match(toasts.at(-1), /Could not refresh/);
   assert.equal(state.counts.floor_it, beforeCount + 2);
   signalFactory = (ms) => AbortSignal.timeout(ms);
+  fetchHandler = baseFetch;
+
+  // Writes share the same deadline, including the time spent reading a response.
+  fetchHandler = async (url, init) => {
+    assert.ok(init.signal instanceof AbortSignal);
+    return baseFetch(url, init);
+  };
+  await sync.adjustCard("floor_it", 1);
+  assert.equal(state.counts.floor_it, beforeCount + 3);
   fetchHandler = baseFetch;
 
   // 5. External edit is picked up by refreshResults
