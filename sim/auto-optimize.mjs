@@ -19,7 +19,6 @@ import { createDistributedCoordinator } from "./distributed-coordinator.mjs";
 import {
   DISTRIBUTED_PROTOCOL_VERSION,
   buildCompatibilityStamp,
-  computeSimEngineHash,
 } from "./distributed-protocol.mjs";
 import {
   buildDeckEvalCacheKey,
@@ -312,20 +311,14 @@ export async function runAutoOptimize(options = {}) {
       const cached = evalCache ? evalCache.get(key, expectedGames) : null;
       if (cached) {
         cachedDeckResults.set(i, cached);
-        cacheStats.hits++;
-        cacheStats.gamesSaved += expectedGames;
         continue;
       }
       const existingPrimary = firstUncachedByKey.get(key);
       if (existingPrimary !== undefined) {
         duplicateDeckMap.set(i, existingPrimary);
-        cacheStats.hits++;
-        cacheStats.gamesSaved += expectedGames;
       } else {
         firstUncachedByKey.set(key, i);
         primaryKeysByIdx.set(i, key);
-        cacheStats.misses++;
-        cacheStats.gamesSimulated += expectedGames;
       }
     }
 
@@ -335,6 +328,16 @@ export async function runAutoOptimize(options = {}) {
       duplicateDeckMap,
       primaryKeysByIdx,
     };
+  }
+
+  function recordDistributedStageCacheStats(stageDecksCount, stageStats) {
+    const cachedDecks = stageStats?.cachedDecks ?? 0;
+    const cachedGames = stageStats?.cachedGames ?? 0;
+    const totalGames = stageStats?.totalGames ?? 0;
+    cacheStats.hits += cachedDecks;
+    cacheStats.misses += Math.max(0, stageDecksCount - cachedDecks);
+    cacheStats.gamesSaved += cachedGames;
+    cacheStats.gamesSimulated += Math.max(0, totalGames - cachedGames);
   }
 
   function recordBatchResults(results, primaryKeysByIdx, expectedGames) {
@@ -355,6 +358,13 @@ export async function runAutoOptimize(options = {}) {
     }
 
     const { cachedDeckResults, duplicateDeckMap, primaryKeysByIdx } = prepareCachedBatch(req);
+    const hitDecks = cachedDeckResults.size + duplicateDeckMap.size;
+    const missDecks = primaryKeysByIdx.size;
+    cacheStats.hits += hitDecks;
+    cacheStats.misses += missDecks;
+    cacheStats.gamesSaved += hitDecks * expectedGames;
+    cacheStats.gamesSimulated += missDecks * expectedGames;
+
     const resolved = new Array(req.decks.length);
 
     for (const [deckIdx, rec] of cachedDeckResults.entries()) {
@@ -397,7 +407,7 @@ export async function runAutoOptimize(options = {}) {
     const compatibility = buildCompatibilityStamp({
       protocolVersion: DISTRIBUTED_PROTOCOL_VERSION,
       optimizerVersion,
-      simEngineHash: computeSimEngineHash(distributedOpts.fleetWorkerPath || WORKER_PATH),
+      simEngineHash,
       cardsHash,
       opponentsHash,
     });
@@ -733,6 +743,7 @@ export async function runAutoOptimize(options = {}) {
               throw new Error(`Distributed stage ${stageId} cancelled (${stageOutcome.reason})`);
             }
             res = stageOutcome.result;
+            recordDistributedStageCacheStats(stageDecks.length, stageOutcome.stats);
             if (batch) {
               recordBatchResults(res.results, batch.primaryKeysByIdx, batch.expectedGames);
             }
@@ -885,6 +896,7 @@ export async function runAutoOptimize(options = {}) {
         throw new Error(`Distributed stage final cancelled (${stageOutcome.reason})`);
       }
       finalRes = stageOutcome.result;
+      recordDistributedStageCacheStats(finalDecks.length, stageOutcome.stats);
       if (batch) {
         recordBatchResults(finalRes.results, batch.primaryKeysByIdx, batch.expectedGames);
       }

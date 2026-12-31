@@ -1104,6 +1104,11 @@ export function createDistributedCoordinator(options = {}) {
     const cachedGames = tasks
       .filter((t) => t.status === "cached")
       .reduce((sum, t) => sum + t.totalGames, 0);
+    const activeDeckIndices = new Set();
+    for (const t of activeTasks) {
+      for (let k = 0; k < t.deckCount; k++) activeDeckIndices.add(t.deckStart + k);
+    }
+    const cachedDecks = decks.length - activeDeckIndices.size;
     let restoredGames = 0;
 
     if (
@@ -1158,6 +1163,7 @@ export function createDistributedCoordinator(options = {}) {
         stageId,
         totalTasks: tasks.length,
         cachedTasks: cachedTaskCount,
+        cachedDecks,
         completedTasks: completedMap.size + cachedTaskCount,
         restoredTasks: restoredTaskCount,
         totalGames,

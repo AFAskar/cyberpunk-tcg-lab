@@ -94,6 +94,8 @@ function atomicWriteJson(filePath, obj) {
  * Bounded, disposable, single-writer LRU cache for exact deck evaluation inputs.
  * In distributed mode, only the coordinator reads and writes the cache file;
  * pull workers never access it. Corrupt or missing files are safely ignored.
+ * LRU recency is refreshed in memory on hits and persisted when new entries are
+ * saved (approximate across read-only invocations to avoid disk writes on warm runs).
  */
 export function createDeckEvalCache({
   cachePath = null,
