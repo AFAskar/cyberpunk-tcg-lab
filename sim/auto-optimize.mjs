@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -76,6 +76,48 @@ function mutateDeck(deck, pool, rng) {
   return next.sort();
 }
 
+const WORKER_MAX_BUFFER = 32 * 1024 * 1024;
+const READ_MAX_ATTEMPTS = 3;
+const READ_RETRY_DELAY_MS = 150;
+const RETRYABLE_NETWORK_ERROR_CODES = new Set([
+  "UND_ERR_SOCKET",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "EPIPE",
+  "ETIMEDOUT",
+  "ERR_STREAM_PREMATURE_CLOSE",
+]);
+
+function isRetryableNetworkError(err, seen = new Set()) {
+  if (!err || typeof err !== "object" || seen.has(err) || seen.size > 10) return false;
+  seen.add(err);
+  if (typeof err.code === "string" && RETRYABLE_NETWORK_ERROR_CODES.has(err.code)) {
+    return true;
+  }
+  if (err.cause && isRetryableNetworkError(err.cause, seen)) {
+    return true;
+  }
+  if (Array.isArray(err.errors)) {
+    return err.errors.some((nested) => isRetryableNetworkError(nested, seen));
+  }
+  return false;
+}
+
+function formatErrorDetail(err) {
+  const cause = err?.cause;
+  const code = cause?.code || err?.code;
+  const message = cause?.message || err?.message || String(err);
+  return code ? `${code}: ${message}` : message;
+}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function defaultRunWorker({ decks, gamesPerOpp, baseSeed, bot, threads, opponents }) {
   const payload = {
     bot,
@@ -85,12 +127,63 @@ function defaultRunWorker({ decks, gamesPerOpp, baseSeed, bot, threads, opponent
     opponents,
     decks,
   };
-  const stdout = execFileSync(process.execPath, [WORKER_PATH, "-"], {
-    input: JSON.stringify(payload),
-    encoding: "utf8",
-    maxBuffer: 32 * 1024 * 1024,
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [WORKER_PATH, "-"], {
+      stdio: ["pipe", "pipe", "inherit"],
+    });
+    const chunks = [];
+    let stdoutBytes = 0;
+    let settled = false;
+
+    const finishError = (err) => {
+      if (settled) return;
+      settled = true;
+      if (child.pid && child.exitCode === null && !child.killed) child.kill();
+      reject(err);
+    };
+
+    child.stdout.on("data", (chunk) => {
+      if (settled) return;
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > WORKER_MAX_BUFFER) {
+        finishError(new Error(`Fleet worker stdout exceeded ${WORKER_MAX_BUFFER} bytes`));
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    child.stdout.on("error", finishError);
+
+    child.stdin.on("error", (err) => {
+      if (err.code !== "EPIPE" && err.code !== "ERR_STREAM_DESTROYED") {
+        finishError(err);
+      }
+    });
+
+    child.on("error", finishError);
+
+    child.on("close", (code, signal) => {
+      if (settled) return;
+      settled = true;
+      if (code !== 0) {
+        reject(
+          new Error(
+            signal
+              ? `Fleet worker terminated by signal ${signal}`
+              : `Fleet worker exited with code ${code}`,
+          ),
+        );
+        return;
+      }
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      } catch (err) {
+        reject(err);
+      }
+    });
+
+    child.stdin.end(JSON.stringify(payload));
   });
-  return JSON.parse(stdout);
 }
 
 export async function runAutoOptimize(options = {}) {
@@ -133,27 +226,64 @@ export async function runAutoOptimize(options = {}) {
   const cardsHash = hashJsonData(cards);
   const opponentsHash = hashJsonData(opponents);
 
+  async function withReadRetry(label, fn) {
+    for (let attempt = 1; attempt <= READ_MAX_ATTEMPTS; attempt++) {
+      try {
+        return await fn();
+      } catch (err) {
+        if (!isRetryableNetworkError(err) || attempt === READ_MAX_ATTEMPTS) {
+          throw err;
+        }
+        logger.log(
+          `[auto-optimize] Transient error during ${label} (${formatErrorDetail(err)}); retrying (${attempt}/${READ_MAX_ATTEMPTS - 1})...`,
+        );
+        if (attempt > 1) await delay(READ_RETRY_DELAY_MS);
+      }
+    }
+  }
+
   async function fetchCollection() {
-    const res = await fetchImpl(`${trackerUrl}/api/collection`);
-    if (!res.ok) throw new Error(`Failed to fetch collection: HTTP ${res.status}`);
-    return res.json();
+    return withReadRetry("fetch collection", async () => {
+      const res = await fetchImpl(`${trackerUrl}/api/collection`, {
+        headers: { Connection: "close" },
+      });
+      if (!res.ok) {
+        void res.body?.cancel().catch(() => {});
+        throw new Error(`Failed to fetch collection: HTTP ${res.status}`);
+      }
+      return await res.json();
+    });
   }
 
   async function fetchStoredResults() {
-    const res = await fetchImpl(`${trackerUrl}/api/results`);
-    if (res.status === 404) return null;
-    if (!res.ok) throw new Error(`Failed to fetch stored results: HTTP ${res.status}`);
-    try {
-      return await res.json();
-    } catch {
-      return null;
-    }
+    return withReadRetry("fetch stored results", async () => {
+      const res = await fetchImpl(`${trackerUrl}/api/results`, {
+        headers: { Connection: "close" },
+      });
+      if (res.status === 404) {
+        void res.body?.cancel().catch(() => {});
+        return null;
+      }
+      if (!res.ok) {
+        void res.body?.cancel().catch(() => {});
+        throw new Error(`Failed to fetch stored results: HTTP ${res.status}`);
+      }
+      try {
+        return await res.json();
+      } catch (err) {
+        if (err instanceof SyntaxError) return null;
+        throw err;
+      }
+    });
   }
 
   async function postResults(report) {
     const res = await fetchImpl(`${trackerUrl}/api/results`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Connection: "close",
+      },
       body: JSON.stringify(report),
     });
     void res.body?.cancel().catch(() => {});

@@ -789,3 +789,127 @@ test("CLI exits unsuccessfully after exhausting publication retries", async (t) 
   );
   assert.equal(attempts, 2);
 });
+
+test("retries transient read socket errors without losing change detection, surfaces persistent read errors, and never replays POST writes", async (t) => {
+  const srv = await startTempServer(t);
+  let intercept = null;
+  const seenConnections = [];
+  const rawListeners = srv.server.listeners("request");
+  srv.server.removeAllListeners("request");
+  srv.server.on("request", (req, res) => {
+    seenConnections.push(`${req.method} ${req.url}:${req.headers.connection}`);
+    if (intercept && intercept(req, res)) return;
+    for (const fn of rawListeners) fn.call(srv.server, req, res);
+  });
+
+  // 1. Initial GET /api/results + mid-run GET /api/collection socket drops recover via retry
+  let resultsGets = 0;
+  let droppedInitialResults = false;
+  let droppedMidRunCollection = false;
+  let collectionGets = 0;
+  intercept = (req) => {
+    if (req.method === "GET" && req.url === "/api/results") {
+      resultsGets++;
+      if (!droppedInitialResults) {
+        droppedInitialResults = true;
+        req.socket.destroy();
+        return true;
+      }
+    }
+    if (req.method === "GET" && req.url === "/api/collection") {
+      collectionGets++;
+      if (collectionGets === 2 && !droppedMidRunCollection) {
+        droppedMidRunCollection = true;
+        req.socket.destroy();
+        return true;
+      }
+    }
+    return false;
+  };
+  const run1 = await optimize(srv, makeDeterministicWorker(), { force: true });
+  assert.equal(run1.action, "updated");
+  assert.equal(run1.attempts, 1);
+  assert.equal(droppedInitialResults, true);
+  assert.equal(resultsGets, 2);
+  assert.equal(droppedMidRunCollection, true);
+  assert.ok(seenConnections.includes("GET /api/collection:close"));
+  assert.ok(seenConnections.includes("GET /api/results:close"));
+  assert.ok(seenConnections.includes("POST /api/results:close"));
+
+  // 2. Stale socket on mid-run collection check still detects a concurrent collection change
+  let mutatedAndDropped = false;
+  let dropNextCollection = false;
+  intercept = (req) => {
+    if (req.method === "GET" && req.url === "/api/collection" && dropNextCollection) {
+      dropNextCollection = false;
+      req.socket.destroy();
+      return true;
+    }
+    return false;
+  };
+  const run2 = await optimize(
+    srv,
+    makeDeterministicWorker(async (req) => {
+      if (!mutatedAndDropped && req.phase === "evolve" && req.attempt === 1) {
+        mutatedAndDropped = true;
+        await apiJson(srv.baseUrl, "/api/card", { id: "floor_it", delta: 1 });
+        dropNextCollection = true;
+      }
+    }),
+    { force: true },
+  );
+  const latestCol = (await apiJson(srv.baseUrl, "/api/collection")).body;
+  assert.equal(run2.action, "updated");
+  assert.equal(run2.attempts, 2);
+  assert.equal(run2.collectionHash, latestCol.sha256);
+  assert.equal(dropNextCollection, false);
+
+  // 3. Persistent read socket failures exhaust bounded retries and surface UND_ERR_SOCKET
+  let persistentGets = 0;
+  intercept = (req) => {
+    if (req.method === "GET" && req.url === "/api/collection") {
+      persistentGets++;
+      req.socket.destroy();
+      return true;
+    }
+    return false;
+  };
+  await assert.rejects(
+    optimize(srv, makeDeterministicWorker(), { force: true }),
+    (err) => err?.cause?.code === "UND_ERR_SOCKET",
+  );
+  assert.equal(persistentGets, 3);
+
+  // 4. Non-retryable HTTP errors on reads are not retried
+  let httpErrorGets = 0;
+  intercept = (req, res) => {
+    if (req.method === "GET" && req.url === "/api/collection") {
+      httpErrorGets++;
+      res.writeHead(500).end("boom");
+      return true;
+    }
+    return false;
+  };
+  await assert.rejects(
+    optimize(srv, makeDeterministicWorker(), { force: true }),
+    /Failed to fetch collection: HTTP 500/,
+  );
+  assert.equal(httpErrorGets, 1);
+
+  // 5. POST /api/results socket drop is never replayed
+  let postDrops = 0;
+  intercept = (req) => {
+    if (req.method === "POST" && req.url === "/api/results") {
+      postDrops++;
+      req.socket.destroy();
+      return true;
+    }
+    return false;
+  };
+  await assert.rejects(
+    optimize(srv, makeDeterministicWorker(), { force: true }),
+    (err) => err?.cause?.code === "UND_ERR_SOCKET",
+  );
+  assert.equal(postDrops, 1);
+  intercept = null;
+});
