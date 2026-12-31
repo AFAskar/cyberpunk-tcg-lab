@@ -74,6 +74,7 @@ test("exact-input cache produces identical results, serves warm re-runs with zer
     simSettings: TINY_SIM_SETTINGS,
     workerFn: worker,
     cachePath,
+    simEngineHash: "test-deck-aware-worker",
     force: true,
     logger: QUIET_LOGGER,
   });
@@ -86,6 +87,7 @@ test("exact-input cache produces identical results, serves warm re-runs with zer
     simSettings: TINY_SIM_SETTINGS,
     workerFn: worker,
     cachePath,
+    simEngineHash: "test-deck-aware-worker",
     force: true,
     logger: QUIET_LOGGER,
   });
@@ -105,6 +107,7 @@ test("exact-input cache produces identical results, serves warm re-runs with zer
     simSettings: TINY_SIM_SETTINGS,
     workerFn: worker,
     cachePath,
+    simEngineHash: "test-deck-aware-worker",
     logger: QUIET_LOGGER,
   });
   assert.equal(offColor.action, "updated");

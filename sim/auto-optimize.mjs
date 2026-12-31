@@ -261,10 +261,14 @@ export async function runAutoOptimize(options = {}) {
     options.cache !== undefined ? Boolean(options.cache) : process.env.SIM_CACHE !== "0";
   const envCachePath = process.env.SIM_CACHE_PATH?.trim();
   const envDataDir = process.env.DATA_DIR?.trim();
+  const hasExplicitSimEngineHash =
+    typeof options.simEngineHash === "string" && options.simEngineHash.trim().length > 0;
   const resolvedCachePath = !cacheEnabled
     ? null
     : options.cachePath !== undefined
-      ? options.cachePath
+      ? options.workerFn && !hasExplicitSimEngineHash
+        ? null
+        : options.cachePath
       : options.workerFn
         ? null
         : envCachePath
@@ -272,10 +276,10 @@ export async function runAutoOptimize(options = {}) {
           : envDataDir
             ? path.join(envDataDir, "deck-eval-cache.json")
             : null;
-  const simEngineHash =
-    options.simEngineHash ??
-    coordinator?.getInfo?.()?.compatibility?.simEngineHash ??
-    computeFileSha256(distributedOpts.fleetWorkerPath || WORKER_PATH);
+  const simEngineHash = hasExplicitSimEngineHash
+    ? options.simEngineHash.trim()
+    : coordinator?.getInfo?.()?.compatibility?.simEngineHash ??
+      computeFileSha256(distributedOpts.fleetWorkerPath || WORKER_PATH);
   const evalCache = cacheEnabled
     ? createDeckEvalCache({
         cachePath: resolvedCachePath,
@@ -334,10 +338,13 @@ export async function runAutoOptimize(options = {}) {
     const cachedDecks = stageStats?.cachedDecks ?? 0;
     const cachedGames = stageStats?.cachedGames ?? 0;
     const totalGames = stageStats?.totalGames ?? 0;
+    const restoredGames = stageStats?.restoredGames ?? 0;
+    const newlyCompletedGames =
+      stageStats?.newlyCompletedGames ?? Math.max(0, totalGames - cachedGames - restoredGames);
     cacheStats.hits += cachedDecks;
     cacheStats.misses += Math.max(0, stageDecksCount - cachedDecks);
     cacheStats.gamesSaved += cachedGames;
-    cacheStats.gamesSimulated += Math.max(0, totalGames - cachedGames);
+    cacheStats.gamesSimulated += newlyCompletedGames;
   }
 
   function recordBatchResults(results, primaryKeysByIdx, expectedGames) {
