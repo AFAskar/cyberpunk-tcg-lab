@@ -41,3 +41,24 @@ Environment variables:
 - `SIM_GENERATIONS`: Generations per trio (default `4`)
 - `SIM_GAMES_PER_OPP`: Games per opponent per generation (default `4`)
 - `SIM_FINAL_GAMES_PER_OPP`: Final evaluation games per opponent (default `12`)
+
+## Distributed Optimization
+
+For multi-node execution across Kubernetes pods and optional standalone ARM64 Linux hosts over a private VPN, run the optimizer in coordinator mode and attach pull workers:
+
+```bash
+# Coordinator (only the coordinator reads /api/collection and posts /api/results)
+TRACKER_URL=http://127.0.0.1:3000 \
+COORDINATOR_HOST=0.0.0.0 \
+COORDINATOR_PORT=3100 \
+DISTRIBUTED_AUTH_TOKEN="replace-with-shared-secret" \
+npm run optimize:distributed
+
+# Pull worker (Kubernetes pod or standalone ARM64/x86_64 Linux host)
+COORDINATOR_URL=http://127.0.0.1:3100 \
+DISTRIBUTED_AUTH_TOKEN="replace-with-shared-secret" \
+WORKER_THREADS=2 \
+npm run worker
+```
+
+See [docs/distributed-optimization.md](docs/distributed-optimization.md) for architecture, durable checkpointing, lease retries, CPU limits, Kubernetes manifests, standalone ARM64 VPN setup, and benchmarks (`npm run benchmark`).
