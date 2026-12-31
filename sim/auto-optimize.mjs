@@ -15,6 +15,12 @@ import {
   normalizePositiveInt,
   normalizeSimSettings,
 } from "../src/freshness.mjs";
+import { createDistributedCoordinator } from "./distributed-coordinator.mjs";
+import {
+  DISTRIBUTED_PROTOCOL_VERSION,
+  buildCompatibilityStamp,
+  computeSimEngineHash,
+} from "./distributed-protocol.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, "..");
@@ -24,13 +30,15 @@ const WORKER_PATH = path.join(__dirname, "fleet-worker.mjs");
 
 function mulberry32(seed) {
   let a = seed >>> 0;
-  return () => {
+  const next = () => {
     a |= 0;
     a = (a + 0x6d2b79f5) | 0;
     let t = Math.imul(a ^ (a >>> 15), 1 | a);
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
+  next.getState = () => a >>> 0;
+  return next;
 }
 
 function expandPool(pool) {
@@ -226,12 +234,65 @@ export async function runAutoOptimize(options = {}) {
   const cardsHash = hashJsonData(cards);
   const opponentsHash = hashJsonData(opponents);
 
+  const distributedEnabled = Boolean(
+    options.coordinator ||
+      options.distributed === true ||
+      (options.distributed && typeof options.distributed === "object") ||
+      (options.distributed !== false &&
+        !options.workerFn &&
+        (process.env.OPTIMIZER_MODE === "distributed" || process.env.DISTRIBUTED === "1")),
+  );
+  const distributedOpts =
+    options.distributed && typeof options.distributed === "object" ? options.distributed : {};
+  let coordinator = options.coordinator || null;
+  let ownsCoordinator = false;
+  const abortSignal = options.signal || null;
+
+  function throwIfAborted() {
+    if (abortSignal?.aborted) {
+      const err = new Error("Optimization aborted");
+      err.name = "AbortError";
+      throw err;
+    }
+  }
+
+  if (distributedEnabled && !coordinator) {
+    throwIfAborted();
+    const compatibility = buildCompatibilityStamp({
+      protocolVersion: DISTRIBUTED_PROTOCOL_VERSION,
+      optimizerVersion,
+      simEngineHash: computeSimEngineHash(distributedOpts.fleetWorkerPath || WORKER_PATH),
+      cardsHash,
+      opponentsHash,
+    });
+    const checkpointPath =
+      distributedOpts.checkpointPath !== undefined
+        ? distributedOpts.checkpointPath
+        : process.env.DISTRIBUTED_CHECKPOINT_FILE ||
+          (process.env.DATA_DIR ? path.join(process.env.DATA_DIR, "optimizer-checkpoint.json") : null);
+    const localWorkerThreads =
+      distributedOpts.localWorkerThreads ??
+      (process.env.COORDINATOR_LOCAL_THREADS !== undefined &&
+      process.env.COORDINATOR_LOCAL_THREADS.trim() !== ""
+        ? process.env.COORDINATOR_LOCAL_THREADS
+        : threads);
+    coordinator = createDistributedCoordinator({
+      ...distributedOpts,
+      compatibility,
+      checkpointPath,
+      localWorkerThreads,
+      logger,
+    });
+    ownsCoordinator = true;
+  }
+
   async function withReadRetry(label, fn) {
     for (let attempt = 1; attempt <= READ_MAX_ATTEMPTS; attempt++) {
+      throwIfAborted();
       try {
         return await fn();
       } catch (err) {
-        if (!isRetryableNetworkError(err) || attempt === READ_MAX_ATTEMPTS) {
+        if (abortSignal?.aborted || !isRetryableNetworkError(err) || attempt === READ_MAX_ATTEMPTS) {
           throw err;
         }
         logger.log(
@@ -244,9 +305,9 @@ export async function runAutoOptimize(options = {}) {
 
   async function fetchCollection() {
     return withReadRetry("fetch collection", async () => {
-      const res = await fetchImpl(`${trackerUrl}/api/collection`, {
-        headers: { Connection: "close" },
-      });
+      const init = { headers: { Connection: "close" } };
+      if (abortSignal) init.signal = abortSignal;
+      const res = await fetchImpl(`${trackerUrl}/api/collection`, init);
       if (!res.ok) {
         void res.body?.cancel().catch(() => {});
         throw new Error(`Failed to fetch collection: HTTP ${res.status}`);
@@ -257,9 +318,9 @@ export async function runAutoOptimize(options = {}) {
 
   async function fetchStoredResults() {
     return withReadRetry("fetch stored results", async () => {
-      const res = await fetchImpl(`${trackerUrl}/api/results`, {
-        headers: { Connection: "close" },
-      });
+      const init = { headers: { Connection: "close" } };
+      if (abortSignal) init.signal = abortSignal;
+      const res = await fetchImpl(`${trackerUrl}/api/results`, init);
       if (res.status === 404) {
         void res.body?.cancel().catch(() => {});
         return null;
@@ -278,14 +339,17 @@ export async function runAutoOptimize(options = {}) {
   }
 
   async function postResults(report) {
-    const res = await fetchImpl(`${trackerUrl}/api/results`, {
+    throwIfAborted();
+    const init = {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Connection: "close",
       },
       body: JSON.stringify(report),
-    });
+    };
+    if (abortSignal) init.signal = abortSignal;
+    const res = await fetchImpl(`${trackerUrl}/api/results`, init);
     void res.body?.cancel().catch(() => {});
     if (res.status === 409) return { conflict: true };
     if (!res.ok) throw new Error(`Failed to post results: HTTP ${res.status}`);
@@ -298,8 +362,27 @@ export async function runAutoOptimize(options = {}) {
   }
 
   let lastCollectionHash = null;
+  const onAbort = () => {
+    if (coordinator) {
+      void coordinator.close();
+    }
+  };
+  abortSignal?.addEventListener("abort", onAbort, { once: true });
 
+  try {
+  if (ownsCoordinator && coordinator) {
+    const info = await coordinator.start();
+    logger.log(
+      `[auto-optimize] Distributed coordinator listening on ${info.url} (auth=${info.hasAuthToken ? "bearer" : "none"}, checkpoint=${info.checkpointPath || "disabled"})`,
+    );
+    if (typeof options.onCoordinatorReady === "function") {
+      await options.onCoordinatorReady(coordinator, info);
+    }
+  } else if (coordinator && typeof options.onCoordinatorReady === "function") {
+    await options.onCoordinatorReady(coordinator, coordinator.getInfo());
+  }
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    throwIfAborted();
     logger.log(`[auto-optimize] Fetching collection and stored results from ${trackerUrl} (attempt ${attempt}/${maxAttempts})`);
     const [collection, storedResults] = await Promise.all([
       fetchCollection(),
@@ -329,6 +412,7 @@ export async function runAutoOptimize(options = {}) {
     });
 
     if (!force && freshness.isCurrent) {
+      coordinator?.clearCheckpoint();
       logger.log(
         `[auto-optimize] Stored result is fresh (status=${storedResults.status}, fingerprint=${fingerprint.slice(0, 12)}). Skipping.`,
       );
@@ -343,7 +427,7 @@ export async function runAutoOptimize(options = {}) {
 
     const reason = force ? "forced" : freshness.status;
     logger.log(
-      `[auto-optimize] Recomputing (reason=${reason}, collection=${collection.sha256.slice(0, 12)}, fingerprint=${fingerprint.slice(0, 12)})...`,
+      `[auto-optimize] Recomputing (reason=${reason}, mode=${coordinator ? "distributed" : "local"}, collection=${collection.sha256.slice(0, 12)}, fingerprint=${fingerprint.slice(0, 12)})...`,
     );
 
     const reportMeta = {
@@ -367,11 +451,13 @@ export async function runAutoOptimize(options = {}) {
       };
       const post = await postResults(report);
       if (post.conflict) {
+        coordinator?.clearCheckpoint();
         logger.log(
           "[auto-optimize] Collection changed before recording no-viable-trio result; retrying with latest collection...",
         );
         continue;
       }
+      coordinator?.clearCheckpoint();
       logger.log(
         "[auto-optimize] Recorded no-viable-trio status (no viable Legend trios with >= 40 matching main-deck cards).",
       );
@@ -387,101 +473,278 @@ export async function runAutoOptimize(options = {}) {
 
     const trios = getViableTrios(collectionLegends, collectionMain, cardById);
 
-    const rng = mulberry32(parseInt(collection.sha256.slice(0, 8), 16) || 1337);
-    const candidates = [];
+    const persistCheckpoint = (state) => {
+      if (!coordinator) return;
+      coordinator.saveCheckpoint({
+        ...reportMeta,
+        ...state,
+      });
+    };
+
+    const restored = coordinator
+      ? coordinator.loadCheckpoint({
+          ...reportMeta,
+          trios,
+        })
+      : null;
+
+    if (coordinator) {
+      coordinator.startRun({
+        fingerprint,
+        collectionHash: collection.sha256,
+      });
+    }
+
+    let rng;
+    let candidates;
+    let startPhase = "evolve";
+    let startTrioIndex = 0;
+    let startGen = 0;
+    let restoredPop = null;
+    let restoredStage = null;
+
+    if (restored) {
+      rng = mulberry32(restored.rngState);
+      candidates = restored.candidates;
+      startPhase = restored.phase;
+      startTrioIndex = restored.trioIndex;
+      startGen = restored.generation ?? 0;
+      restoredPop = restored.population ?? null;
+      restoredStage = restored.currentStage ?? null;
+      logger.log(
+        `[auto-optimize] Resuming from checkpoint (phase=${startPhase}, trio=${startTrioIndex}/${trios.length}, gen=${startGen})...`,
+      );
+    } else {
+      rng = mulberry32(parseInt(collection.sha256.slice(0, 8), 16) || 1337);
+      candidates = [];
+    }
+
     let collectionChangedMidRun = false;
 
-    for (const trio of trios) {
-      logger.log(`[auto-optimize] Evolving trio ${trio.id} (pool=${trio.total} cards)...`);
-      let pop = Array.from({ length: simSettings.population }, (_, idx) => ({
-        name: `${trio.id}#init-${idx}`,
-        trio: trio.id,
-        legends: trio.legends,
-        main: randomDeck(trio.pool, rng, 40),
-      }));
-
-      for (let gen = 0; gen < simSettings.generations; gen++) {
-        const res = await workerFn({
-          decks: pop.map((d) => ({
-            name: d.name,
-            legends: d.legends,
-            main: d.main,
-            sideboard: [],
-          })),
-          gamesPerOpp: simSettings.gamesPerOpp,
-          baseSeed: 10000 + gen * 1000,
-          bot: simSettings.bot,
-          threads,
-          opponents,
-          phase: "evolve",
-          trio: trio.id,
-          generation: gen,
-          attempt,
-        });
-
-        if (await hasCollectionChanged(collection.sha256)) {
-          collectionChangedMidRun = true;
-          break;
+    if (startPhase === "evolve") {
+      for (let trioIndex = startTrioIndex; trioIndex < trios.length; trioIndex++) {
+        const trio = trios[trioIndex];
+        logger.log(`[auto-optimize] Evolving trio ${trio.id} (pool=${trio.total} cards)...`);
+        let pop;
+        let genStart = 0;
+        if (trioIndex === startTrioIndex && restoredPop) {
+          pop = restoredPop;
+          genStart = startGen;
+          restoredPop = null;
+        } else {
+          pop = Array.from({ length: simSettings.population }, (_, idx) => ({
+            name: `${trio.id}#init-${idx}`,
+            trio: trio.id,
+            legends: trio.legends,
+            main: randomDeck(trio.pool, rng, 40),
+          }));
         }
 
-        const scored = pop.map((d, idx) => ({
-          ...d,
-          winRate: res.results[idx].winRate,
-          wins: res.results[idx].wins,
-          games: res.results[idx].games,
-        }));
-        scored.sort((a, b) => b.winRate - a.winRate);
-        const elites = scored.slice(0, Math.max(2, Math.floor(simSettings.population / 3)));
-        logger.log(
-          `  gen ${gen + 1}/${simSettings.generations}: best ${(elites[0].winRate * 100).toFixed(2)}%`,
-        );
-        if (gen === simSettings.generations - 1) {
-          candidates.push(...elites.slice(0, 2));
-        } else {
-          const nextPop = [...elites];
-          while (nextPop.length < simSettings.population) {
-            const parent = elites[Math.floor(rng() * elites.length)];
-            nextPop.push({
-              name: `${trio.id}#g${gen + 1}-${nextPop.length}`,
+        for (let gen = genStart; gen < simSettings.generations; gen++) {
+          throwIfAborted();
+          const stageId = `evolve:t${trioIndex}:g${gen}`;
+          const stageRestored = restoredStage && restoredStage.stageId === stageId ? restoredStage : null;
+          if (stageRestored) restoredStage = null;
+          const rngStateAtStageStart = rng.getState();
+
+          let res;
+          if (coordinator) {
+            const stageOutcome = await coordinator.evaluateStage({
+              stageId,
+              decks: pop.map((d) => ({
+                name: d.name,
+                legends: d.legends,
+                main: d.main,
+                sideboard: [],
+              })),
+              opponents,
+              gamesPerOpp: simSettings.gamesPerOpp,
+              baseSeed: 10000 + gen * 1000,
+              bot: simSettings.bot,
+              restoredStage: stageRestored,
+              onProgressCheckpoint: (currentStage) =>
+                persistCheckpoint({
+                  phase: "evolve",
+                  trioIndex,
+                  generation: gen,
+                  rngState: rngStateAtStageStart,
+                  population: pop,
+                  candidates,
+                  currentStage,
+                }),
+              checkCollectionChanged: () => hasCollectionChanged(collection.sha256),
+            });
+            if (stageOutcome.cancelled) {
+              if (stageOutcome.reason === "collection_changed") {
+                collectionChangedMidRun = true;
+                break;
+              }
+              throw new Error(`Distributed stage ${stageId} cancelled (${stageOutcome.reason})`);
+            }
+            res = stageOutcome.result;
+          } else {
+            res = await workerFn({
+              decks: pop.map((d) => ({
+                name: d.name,
+                legends: d.legends,
+                main: d.main,
+                sideboard: [],
+              })),
+              gamesPerOpp: simSettings.gamesPerOpp,
+              baseSeed: 10000 + gen * 1000,
+              bot: simSettings.bot,
+              threads,
+              opponents,
+              phase: "evolve",
               trio: trio.id,
-              legends: trio.legends,
-              main: mutateDeck(parent.main, trio.pool, rng),
+              generation: gen,
+              attempt,
             });
           }
-          pop = nextPop;
-        }
-      }
 
-      if (collectionChangedMidRun) break;
+          if (await hasCollectionChanged(collection.sha256)) {
+            collectionChangedMidRun = true;
+            break;
+          }
+
+          const scored = pop.map((d, idx) => ({
+            ...d,
+            winRate: res.results[idx].winRate,
+            wins: res.results[idx].wins,
+            games: res.results[idx].games,
+          }));
+          scored.sort((a, b) => b.winRate - a.winRate);
+          const elites = scored.slice(0, Math.max(2, Math.floor(simSettings.population / 3)));
+          logger.log(
+            `  gen ${gen + 1}/${simSettings.generations}: best ${(elites[0].winRate * 100).toFixed(2)}%`,
+          );
+          if (gen === simSettings.generations - 1) {
+            candidates.push(...elites.slice(0, 2));
+            if (trioIndex + 1 < trios.length) {
+              persistCheckpoint({
+                phase: "evolve",
+                trioIndex: trioIndex + 1,
+                generation: 0,
+                rngState: rng.getState(),
+                population: null,
+                candidates,
+                currentStage: null,
+              });
+            } else {
+              persistCheckpoint({
+                phase: "final",
+                trioIndex: trios.length,
+                generation: 0,
+                rngState: rng.getState(),
+                population: null,
+                candidates,
+                currentStage: null,
+              });
+            }
+          } else {
+            const nextPop = [...elites];
+            while (nextPop.length < simSettings.population) {
+              const parent = elites[Math.floor(rng() * elites.length)];
+              nextPop.push({
+                name: `${trio.id}#g${gen + 1}-${nextPop.length}`,
+                trio: trio.id,
+                legends: trio.legends,
+                main: mutateDeck(parent.main, trio.pool, rng),
+              });
+            }
+            pop = nextPop;
+            persistCheckpoint({
+              phase: "evolve",
+              trioIndex,
+              generation: gen + 1,
+              rngState: rng.getState(),
+              population: pop,
+              candidates,
+              currentStage: null,
+            });
+          }
+        }
+
+        if (collectionChangedMidRun) break;
+      }
     }
 
     if (collectionChangedMidRun) {
+      coordinator?.cancelRun("collection_changed");
+      coordinator?.clearCheckpoint();
       logger.log(
         "[auto-optimize] Collection changed during evolution; discarding stale run and retrying...",
       );
       continue;
     }
 
+    throwIfAborted();
     logger.log(
       `[auto-optimize] Running final evaluation on ${candidates.length} finalists (${simSettings.finalGamesPerOpp} games/opp × ${opponents.length} opps)...`,
     );
-    const finalRes = await workerFn({
-      decks: candidates.map((d, i) => ({
-        name: `${d.trio}#${i + 1}`,
-        legends: d.legends,
-        main: d.main,
-        sideboard: [],
-      })),
-      gamesPerOpp: simSettings.finalGamesPerOpp,
-      baseSeed: 90000,
-      bot: simSettings.bot,
-      threads,
-      opponents,
-      phase: "final",
-      attempt,
-    });
+    let finalRes;
+    if (coordinator) {
+      const stageId = "final";
+      const stageRestored = restoredStage && restoredStage.stageId === stageId ? restoredStage : null;
+      const rngStateAtFinal = rng.getState();
+      const stageOutcome = await coordinator.evaluateStage({
+        stageId,
+        decks: candidates.map((d, i) => ({
+          name: `${d.trio}#${i + 1}`,
+          legends: d.legends,
+          main: d.main,
+          sideboard: [],
+        })),
+        opponents,
+        gamesPerOpp: simSettings.finalGamesPerOpp,
+        baseSeed: 90000,
+        bot: simSettings.bot,
+        restoredStage: stageRestored,
+        onProgressCheckpoint: (currentStage) =>
+          persistCheckpoint({
+            phase: "final",
+            trioIndex: trios.length,
+            generation: 0,
+            rngState: rngStateAtFinal,
+            population: null,
+            candidates,
+            currentStage,
+          }),
+        checkCollectionChanged: () => hasCollectionChanged(collection.sha256),
+      });
+      if (stageOutcome.cancelled) {
+        if (stageOutcome.reason === "collection_changed") {
+          coordinator.cancelRun("collection_changed");
+          coordinator.clearCheckpoint();
+          logger.log(
+            "[auto-optimize] Collection changed during final evaluation; discarding stale result and retrying...",
+          );
+          continue;
+        }
+        throw new Error(`Distributed stage final cancelled (${stageOutcome.reason})`);
+      }
+      finalRes = stageOutcome.result;
+    } else {
+      finalRes = await workerFn({
+        decks: candidates.map((d, i) => ({
+          name: `${d.trio}#${i + 1}`,
+          legends: d.legends,
+          main: d.main,
+          sideboard: [],
+        })),
+        gamesPerOpp: simSettings.finalGamesPerOpp,
+        baseSeed: 90000,
+        bot: simSettings.bot,
+        threads,
+        opponents,
+        phase: "final",
+        attempt,
+      });
+    }
 
     if (await hasCollectionChanged(collection.sha256)) {
+      coordinator?.cancelRun("collection_changed");
+      coordinator?.clearCheckpoint();
       logger.log(
         "[auto-optimize] Collection changed during final evaluation; discarding stale result and retrying...",
       );
@@ -528,12 +791,16 @@ export async function runAutoOptimize(options = {}) {
 
     const post = await postResults(report);
     if (post.conflict) {
+      coordinator?.cancelRun("collection_changed");
+      coordinator?.clearCheckpoint();
       logger.log(
         "[auto-optimize] Server rejected stale result because collection changed; retrying with latest collection...",
       );
       continue;
     }
 
+    coordinator?.cancelRun("completed");
+    coordinator?.clearCheckpoint();
     logger.log(
       `[auto-optimize] Done! Posted champion ${title} (${(champ.mediumWinRate * 100).toFixed(2)}% WR).`,
     );
@@ -547,6 +814,8 @@ export async function runAutoOptimize(options = {}) {
     };
   }
 
+  coordinator?.cancelRun("aborted");
+  coordinator?.clearCheckpoint();
   logger.log(
     `[auto-optimize] Collection changed during optimization across ${maxAttempts} attempt(s); discarded stale results.`,
   );
@@ -556,12 +825,36 @@ export async function runAutoOptimize(options = {}) {
     attempts: maxAttempts,
     collectionHash: lastCollectionHash,
   };
+  } finally {
+    abortSignal?.removeEventListener("abort", onAbort);
+    if (ownsCoordinator && coordinator) {
+      await coordinator.close();
+    }
+  }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const force = process.argv.includes("--force") || process.env.FORCE === "1";
+  const distributed =
+    process.argv.includes("--distributed") ||
+    process.env.OPTIMIZER_MODE === "distributed" ||
+    process.env.DISTRIBUTED === "1";
+  let signal;
+  if (distributed) {
+    const controller = new AbortController();
+    signal = controller.signal;
+    const onSignal = (sig) => {
+      if (controller.signal.aborted) {
+        process.exit(sig === "SIGINT" ? 130 : 143);
+      }
+      console.log(`[auto-optimize] Received ${sig}; shutting down (checkpoint preserved if active)...`);
+      controller.abort();
+    };
+    process.on("SIGINT", () => onSignal("SIGINT"));
+    process.on("SIGTERM", () => onSignal("SIGTERM"));
+  }
   try {
-    const result = await runAutoOptimize({ force });
+    const result = await runAutoOptimize({ force, distributed, signal });
     if (result.action === "aborted") process.exitCode = 1;
   } catch (err) {
     console.error("[auto-optimize] Error:", err);

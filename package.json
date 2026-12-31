@@ -6,6 +6,9 @@
   "scripts": {
     "start": "node src/server.mjs",
     "optimize": "node sim/auto-optimize.mjs",
+    "optimize:distributed": "node sim/auto-optimize.mjs --distributed",
+    "worker": "node sim/worker-agent.mjs",
+    "benchmark": "node sim/benchmark-distributed.mjs",
     "smoke": "node src/smoke.mjs",
     "test": "node --test test/*.test.mjs"
   },
