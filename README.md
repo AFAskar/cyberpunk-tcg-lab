@@ -44,7 +44,7 @@ Environment variables:
 - `SIM_CACHE`: Set `SIM_CACHE=0` (or pass `--no-cache`) to disable exact-input per-deck evaluation caching
 - `SIM_CACHE_PATH`: Optional path for bounded, single-writer disposable deck evaluation cache (defaults to `$DATA_DIR/deck-eval-cache.json` when `DATA_DIR` is set; in distributed mode, only the coordinator reads/writes it)
 
-> **Exact-input cache limitations:** The cache keys on exact `(simEngineHash, cardsHash, opponentsHash, bot, gamesPerOpp, baseSeed, deck)` without altering RNG or generation seeds, so results are bit-for-bit identical to uncached runs. Because the global RNG is seeded by `collection.sha256` and evolution seeds vary per generation (`10000 + gen * 1000`), cache hits occur mainly on repeated/reverted collections, `--force` / mode-switch re-runs, and tight 40-card pools (~0–1.5% on cold >40-card pools or after collection edits).
+> **Deck evaluation cache:** Each viable Legend trio seeds its evolutionary RNG deterministically from its own `(legends, pool)` rather than the full collection hash, while keeping independent per-generation seeds (`10000 + gen * 1000`) so elites are re-evaluated on fresh seeds without overfitting. Unchanged trios (e.g. after adding off-color cards or a new Legend) reuse cached exact-input evaluations across both local and distributed runs. The cache file is bounded (`25,000` LRU entries), single-writer, and disposable.
 
 ## Distributed Optimization
 

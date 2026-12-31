@@ -33,6 +33,11 @@ const DEFAULT_CARDS_PATH = path.join(APP_ROOT, "data/cards.json");
 const DEFAULT_OPPONENTS_PATH = path.join(__dirname, "opponents-11.json");
 const WORKER_PATH = path.join(__dirname, "fleet-worker.mjs");
 
+function computeTrioSeed(trio) {
+  const hash = hashJsonData({ legends: trio.legends, pool: trio.pool });
+  return parseInt(hash.slice(0, 8), 16) || 1337;
+}
+
 function mulberry32(seed) {
   let a = seed >>> 0;
   const next = () => {
@@ -646,7 +651,7 @@ export async function runAutoOptimize(options = {}) {
         `[auto-optimize] Resuming from checkpoint (phase=${startPhase}, trio=${startTrioIndex}/${trios.length}, gen=${startGen})...`,
       );
     } else {
-      rng = mulberry32(parseInt(collection.sha256.slice(0, 8), 16) || 1337);
+      rng = mulberry32(computeTrioSeed(trios[0]));
       candidates = [];
     }
 
@@ -663,6 +668,7 @@ export async function runAutoOptimize(options = {}) {
           genStart = startGen;
           restoredPop = null;
         } else {
+          rng = mulberry32(computeTrioSeed(trio));
           pop = Array.from({ length: simSettings.population }, (_, idx) => ({
             name: `${trio.id}#init-${idx}`,
             trio: trio.id,
@@ -768,7 +774,7 @@ export async function runAutoOptimize(options = {}) {
                 phase: "evolve",
                 trioIndex: trioIndex + 1,
                 generation: 0,
-                rngState: rng.getState(),
+                rngState: computeTrioSeed(trios[trioIndex + 1]),
                 population: null,
                 candidates,
                 currentStage: null,
