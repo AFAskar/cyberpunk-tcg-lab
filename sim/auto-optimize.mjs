@@ -21,6 +21,11 @@ import {
   buildCompatibilityStamp,
   computeSimEngineHash,
 } from "./distributed-protocol.mjs";
+import {
+  buildDeckEvalCacheKey,
+  computeFileSha256,
+  createDeckEvalCache,
+} from "./eval-cache.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, "..");
@@ -247,6 +252,132 @@ export async function runAutoOptimize(options = {}) {
   let coordinator = options.coordinator || null;
   let ownsCoordinator = false;
   const abortSignal = options.signal || null;
+
+  const cacheEnabled =
+    options.cache !== undefined ? Boolean(options.cache) : process.env.SIM_CACHE !== "0";
+  const envCachePath = process.env.SIM_CACHE_PATH?.trim();
+  const envDataDir = process.env.DATA_DIR?.trim();
+  const resolvedCachePath = !cacheEnabled
+    ? null
+    : options.cachePath !== undefined
+      ? options.cachePath
+      : options.workerFn
+        ? null
+        : envCachePath
+          ? envCachePath
+          : envDataDir
+            ? path.join(envDataDir, "deck-eval-cache.json")
+            : null;
+  const simEngineHash =
+    options.simEngineHash ??
+    coordinator?.getInfo?.()?.compatibility?.simEngineHash ??
+    computeFileSha256(distributedOpts.fleetWorkerPath || WORKER_PATH);
+  const evalCache = cacheEnabled
+    ? createDeckEvalCache({
+        cachePath: resolvedCachePath,
+        maxEntries: options.cacheMaxEntries,
+        logger,
+      })
+    : null;
+  const cacheStats = {
+    hits: 0,
+    misses: 0,
+    gamesSaved: 0,
+    gamesSimulated: 0,
+  };
+
+  function prepareCachedBatch({ decks, opponents: batchOpps, gamesPerOpp, baseSeed, bot }) {
+    const expectedGames = gamesPerOpp * batchOpps.length;
+    const cachedDeckResults = new Map();
+    const duplicateDeckMap = new Map();
+    const primaryKeysByIdx = new Map();
+    const firstUncachedByKey = new Map();
+
+    for (let i = 0; i < decks.length; i++) {
+      const deck = decks[i];
+      const key = buildDeckEvalCacheKey({
+        simEngineHash,
+        cardsHash,
+        opponentsHash,
+        bot,
+        gamesPerOpp,
+        baseSeed,
+        deck,
+      });
+      const cached = evalCache ? evalCache.get(key, expectedGames) : null;
+      if (cached) {
+        cachedDeckResults.set(i, cached);
+        cacheStats.hits++;
+        cacheStats.gamesSaved += expectedGames;
+        continue;
+      }
+      const existingPrimary = firstUncachedByKey.get(key);
+      if (existingPrimary !== undefined) {
+        duplicateDeckMap.set(i, existingPrimary);
+        cacheStats.hits++;
+        cacheStats.gamesSaved += expectedGames;
+      } else {
+        firstUncachedByKey.set(key, i);
+        primaryKeysByIdx.set(i, key);
+        cacheStats.misses++;
+        cacheStats.gamesSimulated += expectedGames;
+      }
+    }
+
+    return {
+      expectedGames,
+      cachedDeckResults,
+      duplicateDeckMap,
+      primaryKeysByIdx,
+    };
+  }
+
+  function recordBatchResults(results, primaryKeysByIdx, expectedGames) {
+    if (!evalCache || primaryKeysByIdx.size === 0) return;
+    for (const [deckIdx, key] of primaryKeysByIdx.entries()) {
+      evalCache.set(key, results[deckIdx], expectedGames);
+    }
+    evalCache.save();
+  }
+
+  async function evaluateDecksLocal(req) {
+    const expectedGames = req.gamesPerOpp * req.opponents.length;
+    if (!evalCache) {
+      const res = await workerFn(req);
+      cacheStats.misses += req.decks.length;
+      cacheStats.gamesSimulated += req.decks.length * expectedGames;
+      return res;
+    }
+
+    const { cachedDeckResults, duplicateDeckMap, primaryKeysByIdx } = prepareCachedBatch(req);
+    const resolved = new Array(req.decks.length);
+
+    for (const [deckIdx, rec] of cachedDeckResults.entries()) {
+      resolved[deckIdx] = { ...rec, name: req.decks[deckIdx].name };
+    }
+
+    const primaryIndices = [...primaryKeysByIdx.keys()];
+    if (primaryIndices.length > 0) {
+      const uncachedDecks = primaryIndices.map((idx) => req.decks[idx]);
+      const workerRes = await workerFn({ ...req, decks: uncachedDecks });
+      if (!Array.isArray(workerRes?.results) || workerRes.results.length !== uncachedDecks.length) {
+        throw new Error(
+          `Worker returned ${workerRes?.results?.length ?? "invalid"} results for ${uncachedDecks.length} decks`,
+        );
+      }
+      for (let u = 0; u < primaryIndices.length; u++) {
+        const origIdx = primaryIndices[u];
+        resolved[origIdx] = { ...workerRes.results[u], name: req.decks[origIdx].name };
+      }
+      recordBatchResults(resolved, primaryKeysByIdx, expectedGames);
+    }
+
+    for (const [dupIdx, primaryIdx] of duplicateDeckMap.entries()) {
+      resolved[dupIdx] = { ...resolved[primaryIdx], name: req.decks[dupIdx].name };
+    }
+
+    return { results: resolved };
+  }
 
   function throwIfAborted() {
     if (abortSignal?.aborted) {
@@ -547,21 +678,35 @@ export async function runAutoOptimize(options = {}) {
           if (stageRestored) restoredStage = null;
           const rngStateAtStageStart = rng.getState();
 
+          const stageDecks = pop.map((d) => ({
+            name: d.name,
+            legends: d.legends,
+            main: d.main,
+            sideboard: [],
+          }));
+          const stageBaseSeed = 10000 + gen * 1000;
+
           let res;
           if (coordinator) {
+            const batch = evalCache
+              ? prepareCachedBatch({
+                  decks: stageDecks,
+                  opponents,
+                  gamesPerOpp: simSettings.gamesPerOpp,
+                  baseSeed: stageBaseSeed,
+                  bot: simSettings.bot,
+                })
+              : null;
             const stageOutcome = await coordinator.evaluateStage({
               stageId,
-              decks: pop.map((d) => ({
-                name: d.name,
-                legends: d.legends,
-                main: d.main,
-                sideboard: [],
-              })),
+              decks: stageDecks,
               opponents,
               gamesPerOpp: simSettings.gamesPerOpp,
-              baseSeed: 10000 + gen * 1000,
+              baseSeed: stageBaseSeed,
               bot: simSettings.bot,
               restoredStage: stageRestored,
+              cachedDeckResults: batch?.cachedDeckResults || null,
+              duplicateDeckMap: batch?.duplicateDeckMap || null,
               onProgressCheckpoint: (currentStage) =>
                 persistCheckpoint({
                   phase: "evolve",
@@ -582,16 +727,14 @@ export async function runAutoOptimize(options = {}) {
               throw new Error(`Distributed stage ${stageId} cancelled (${stageOutcome.reason})`);
             }
             res = stageOutcome.result;
+            if (batch) {
+              recordBatchResults(res.results, batch.primaryKeysByIdx, batch.expectedGames);
+            }
           } else {
-            res = await workerFn({
-              decks: pop.map((d) => ({
-                name: d.name,
-                legends: d.legends,
-                main: d.main,
-                sideboard: [],
-              })),
+            res = await evaluateDecksLocal({
+              decks: stageDecks,
               gamesPerOpp: simSettings.gamesPerOpp,
-              baseSeed: 10000 + gen * 1000,
+              baseSeed: stageBaseSeed,
               bot: simSettings.bot,
               threads,
               opponents,
@@ -682,24 +825,36 @@ export async function runAutoOptimize(options = {}) {
     logger.log(
       `[auto-optimize] Running final evaluation on ${candidates.length} finalists (${simSettings.finalGamesPerOpp} games/opp × ${opponents.length} opps)...`,
     );
+    const finalDecks = candidates.map((d, i) => ({
+      name: `${d.trio}#${i + 1}`,
+      legends: d.legends,
+      main: d.main,
+      sideboard: [],
+    }));
     let finalRes;
     if (coordinator) {
       const stageId = "final";
       const stageRestored = restoredStage && restoredStage.stageId === stageId ? restoredStage : null;
       const rngStateAtFinal = rng.getState();
+      const batch = evalCache
+        ? prepareCachedBatch({
+            decks: finalDecks,
+            opponents,
+            gamesPerOpp: simSettings.finalGamesPerOpp,
+            baseSeed: 90000,
+            bot: simSettings.bot,
+          })
+        : null;
       const stageOutcome = await coordinator.evaluateStage({
         stageId,
-        decks: candidates.map((d, i) => ({
-          name: `${d.trio}#${i + 1}`,
-          legends: d.legends,
-          main: d.main,
-          sideboard: [],
-        })),
+        decks: finalDecks,
         opponents,
         gamesPerOpp: simSettings.finalGamesPerOpp,
         baseSeed: 90000,
         bot: simSettings.bot,
         restoredStage: stageRestored,
+        cachedDeckResults: batch?.cachedDeckResults || null,
+        duplicateDeckMap: batch?.duplicateDeckMap || null,
         onProgressCheckpoint: (currentStage) =>
           persistCheckpoint({
             phase: "final",
@@ -724,14 +879,12 @@ export async function runAutoOptimize(options = {}) {
         throw new Error(`Distributed stage final cancelled (${stageOutcome.reason})`);
       }
       finalRes = stageOutcome.result;
+      if (batch) {
+        recordBatchResults(finalRes.results, batch.primaryKeysByIdx, batch.expectedGames);
+      }
     } else {
-      finalRes = await workerFn({
-        decks: candidates.map((d, i) => ({
-          name: `${d.trio}#${i + 1}`,
-          legends: d.legends,
-          main: d.main,
-          sideboard: [],
-        })),
+      finalRes = await evaluateDecksLocal({
+        decks: finalDecks,
         gamesPerOpp: simSettings.finalGamesPerOpp,
         baseSeed: 90000,
         bot: simSettings.bot,
@@ -801,6 +954,13 @@ export async function runAutoOptimize(options = {}) {
 
     coordinator?.cancelRun("completed");
     coordinator?.clearCheckpoint();
+    if (evalCache) {
+      const totalDecks = cacheStats.hits + cacheStats.misses;
+      const totalGames = cacheStats.gamesSaved + cacheStats.gamesSimulated;
+      logger.log(
+        `[auto-optimize] Cache: ${cacheStats.hits}/${totalDecks} deck hits (${cacheStats.gamesSaved}/${totalGames} games skipped).`,
+      );
+    }
     logger.log(
       `[auto-optimize] Done! Posted champion ${title} (${(champ.mediumWinRate * 100).toFixed(2)}% WR).`,
     );
@@ -810,6 +970,7 @@ export async function runAutoOptimize(options = {}) {
       collectionHash: collection.sha256,
       fingerprint,
       attempts: attempt,
+      cacheStats,
       report,
     };
   }
@@ -835,6 +996,7 @@ export async function runAutoOptimize(options = {}) {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const force = process.argv.includes("--force") || process.env.FORCE === "1";
+  const cache = process.argv.includes("--no-cache") ? false : undefined;
   const distributed =
     process.argv.includes("--distributed") ||
     process.env.OPTIMIZER_MODE === "distributed" ||
@@ -854,7 +1016,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     process.on("SIGTERM", () => onSignal("SIGTERM"));
   }
   try {
-    const result = await runAutoOptimize({ force, distributed, signal });
+    const result = await runAutoOptimize({ force, cache, distributed, signal });
     if (result.action === "aborted") process.exitCode = 1;
   } catch (err) {
     console.error("[auto-optimize] Error:", err);
