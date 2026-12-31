@@ -201,11 +201,14 @@ export function createDistributedCoordinator(options = {}) {
   let activeStage = null;
   let listeningPort = null;
   let startingPromise = null;
+  let closingServerPromise = null;
   let closed = false;
   let localWorkerAbort = null;
   let localWorkerPromise = null;
   let lastRemoteActivityAt = 0;
 
+  const MAX_COMPLETED_RECEIPTS = 512;
+  const completedReceipts = new Map();
   const workers = new Map();
   const counters = {
     claims: 0,
@@ -219,6 +222,29 @@ export function createDistributedCoordinator(options = {}) {
     taskFailures: 0,
     localFallbackActivations: 0,
   };
+
+  function recordCompletedReceipt(runId, stageId, taskId, leaseId) {
+    const key = `${runId}:${stageId}:${taskId}`;
+    completedReceipts.set(key, leaseId);
+    while (completedReceipts.size > MAX_COMPLETED_RECEIPTS) {
+      const oldestKey = completedReceipts.keys().next().value;
+      completedReceipts.delete(oldestKey);
+    }
+  }
+
+  function closeServerOnce() {
+    if (!server.listening && listeningPort === null) return Promise.resolve();
+    if (!closingServerPromise) {
+      closingServerPromise = new Promise((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      }).finally(() => {
+        listeningPort = null;
+        closingServerPromise = null;
+      });
+    }
+    return closingServerPromise;
+  }
 
   function isLocalWorker(workerId) {
     return typeof workerId === "string" && workerId.startsWith(LOCAL_WORKER_PREFIX);
@@ -268,6 +294,7 @@ export function createDistributedCoordinator(options = {}) {
         localWorkerFactory({
           coordinatorUrl,
           authToken,
+          allowInsecureHttp: true, // In-process local worker talking to this coordinator's own bound listener
           workerId,
           threads: localWorkerThreads,
           concurrency: 1,
@@ -613,6 +640,24 @@ export function createDistributedCoordinator(options = {}) {
           });
         }
         if (!activeStage || activeStage.settled || body.stageId !== activeStage.stageId) {
+          const receiptKey = `${body.runId}:${body.stageId}:${body.taskId}`;
+          if (completedReceipts.has(receiptKey)) {
+            if (completedReceipts.get(receiptKey) === body.leaseId) {
+              counters.duplicateResults++;
+              return sendJson(res, 200, {
+                ok: true,
+                accepted: true,
+                duplicate: true,
+              });
+            }
+            counters.lateOrRejectedResults++;
+            return sendJson(res, 409, {
+              ok: false,
+              accepted: false,
+              code: "DUPLICATE_OR_LATE_RESULT",
+              error: "Task already completed by another lease",
+            });
+          }
           counters.lateOrRejectedResults++;
           return sendJson(res, 409, {
             ok: false,
@@ -718,6 +763,7 @@ export function createDistributedCoordinator(options = {}) {
         task.completedByWorkerId = workerId;
         task.completedByLeaseId = body.leaseId;
         task.completedAt = now;
+        recordCompletedReceipt(activeRun.runId, stage.stageId, task.taskId, body.leaseId);
 
         activeStage.completedGames += task.totalGames;
         activeRun.completedTasks++;
@@ -942,13 +988,7 @@ export function createDistributedCoordinator(options = {}) {
     }
     await startingPromise;
     if (closed) {
-      if (server.listening || listeningPort !== null) {
-        await new Promise((resolve) => {
-          server.close(() => resolve());
-          server.closeAllConnections?.();
-        });
-        listeningPort = null;
-      }
+      await closeServerOnce();
       throw new Error("Coordinator closed during startup");
     }
     if (localWorkerEnabled) {
@@ -959,6 +999,7 @@ export function createDistributedCoordinator(options = {}) {
 
   function startRun({ fingerprint, collectionHash }) {
     if (activeStage) cancelActiveStage("run_replaced");
+    completedReceipts.clear();
     activeRun = {
       runId: randomUUID(),
       fingerprint,
@@ -974,6 +1015,7 @@ export function createDistributedCoordinator(options = {}) {
 
   function cancelRun(reason = "cancelled") {
     cancelActiveStage(reason);
+    completedReceipts.clear();
     activeRun = null;
   }
 
@@ -1187,13 +1229,7 @@ export function createDistributedCoordinator(options = {}) {
       await startingPromise.catch(() => {});
     }
     await stopLocalWorker();
-    if (server.listening || listeningPort !== null) {
-      await new Promise((resolve) => {
-        server.close(() => resolve());
-        server.closeAllConnections?.();
-      });
-      listeningPort = null;
-    }
+    await closeServerOnce();
   }
 
   return {

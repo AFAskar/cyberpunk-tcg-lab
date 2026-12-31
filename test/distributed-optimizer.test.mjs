@@ -22,6 +22,7 @@ import {
   resolveWorkerThreads,
   splitEvaluationIntoTasks,
   validateAndSanitizeTaskResult,
+  validateCoordinatorUrl,
   verifyBearerToken,
 } from "../sim/distributed-protocol.mjs";
 import { createWarmFleetWorker, runWorkerAgent } from "../sim/worker-agent.mjs";
@@ -187,6 +188,30 @@ test("cgroup CPU limit detection, thread clamping, bearer auth, and compatibilit
   const procCg = path.join(dir, "proc-cgroup");
   writeFileSync(procCg, "0::/system.slice/worker.service\n", "utf8");
   assert.equal(detectEffectiveCpuLimit({ hostCpus: 8, procCgroupPath: procCg, cgroupRoot: cgRoot }), 3);
+
+  // cgroup v1 cpu,cpuacct mount without a /cpu symlink
+  const v1Root = path.join(dir, "cgroup-v1");
+  const v1Svc = path.join(v1Root, "cpu,cpuacct", "kubepods", "pod1");
+  mkdirSync(v1Svc, { recursive: true });
+  writeFileSync(path.join(v1Svc, "cpu.cfs_quota_us"), "200000\n", "utf8");
+  writeFileSync(path.join(v1Svc, "cpu.cfs_period_us"), "100000\n", "utf8");
+  const procCgV1 = path.join(dir, "proc-cgroup-v1");
+  writeFileSync(procCgV1, "3:cpu,cpuacct:/kubepods/pod1\n", "utf8");
+  assert.equal(detectEffectiveCpuLimit({ hostCpus: 8, procCgroupPath: procCgV1, cgroupRoot: v1Root }), 2);
+
+  // Coordinator URL transport guard: non-loopback HTTP fails closed unless explicitly opted in
+  assert.equal(validateCoordinatorUrl("http://127.0.0.1:3100/"), "http://127.0.0.1:3100");
+  assert.equal(validateCoordinatorUrl("http://127.0.0.2:3100/"), "http://127.0.0.2:3100");
+  assert.equal(validateCoordinatorUrl("http://[::ffff:127.0.0.1]:3100/"), "http://[::ffff:127.0.0.1]:3100");
+  assert.equal(validateCoordinatorUrl("https://coordinator.example:3100"), "https://coordinator.example:3100");
+  assert.throws(
+    () => validateCoordinatorUrl("http://coordinator.example:3100"),
+    /Refusing to send bearer token over cleartext HTTP/,
+  );
+  assert.equal(
+    validateCoordinatorUrl("http://coordinator.example:3100", { allowInsecureHttp: true }),
+    "http://coordinator.example:3100",
+  );
 
   assert.equal(resolveWorkerThreads({ requested: 8, cpuLimit: 2 }), 2);
   assert.equal(resolveWorkerThreads({ requested: undefined, cpuLimit: 3, defaultCap: 4 }), 3);
@@ -868,6 +893,58 @@ test("checkpoint rejects engine mismatch, missing finalists, and checkpoint writ
   });
   assert.equal(submitRes.status, 500);
   await stageRejection;
+  assert.equal(coord.getCounters().acceptedResults, 0, "failed checkpoint persistence must not count as accepted");
+
+  // 4. Final-task completion receipt survives stage transition for idempotent retry
+  const stage2 = coord.evaluateStage({
+    stageId: "final-receipt-stage",
+    decks: [dummyDeck],
+    opponents: SYNTHETIC_OPPONENTS.slice(0, 1),
+    gamesPerOpp: 2,
+    baseSeed: 10000,
+    bot: "medium",
+  });
+  const claim2 = await (
+    await fetch(`${info.url}/api/distributed/claim`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer guard-tok" },
+      body: JSON.stringify({ workerId: "w-receipt", compatibility }),
+    })
+  ).json();
+  const payload2 = {
+    workerId: "w-receipt",
+    runId: claim2.task.runId,
+    stageId: claim2.task.stageId,
+    taskId: claim2.task.taskId,
+    leaseId: claim2.task.leaseId,
+    compatibility,
+    result: { results: [{ wins: 1, losses: 1, draws: 0, games: 2 }] },
+  };
+  const firstAck = await fetch(`${info.url}/api/distributed/result`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer guard-tok" },
+    body: JSON.stringify(payload2),
+  });
+  assert.equal(firstAck.status, 200);
+  await stage2;
+
+  // Stage is now finished (activeStage === null), yet retrying the final accepted lease succeeds idempotently
+  const retryFinalAck = await fetch(`${info.url}/api/distributed/result`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer guard-tok" },
+    body: JSON.stringify(payload2),
+  });
+  assert.equal(retryFinalAck.status, 200);
+  assert.equal((await retryFinalAck.json()).duplicate, true);
+
+  // Wrong lease for that completed final task is still rejected with 409
+  const wrongLeaseFinal = await fetch(`${info.url}/api/distributed/result`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer guard-tok" },
+    body: JSON.stringify({ ...payload2, leaseId: "stale-lease" }),
+  });
+  assert.equal(wrongLeaseFinal.status, 409);
+  assert.equal((await wrongLeaseFinal.json()).code, "DUPLICATE_OR_LATE_RESULT");
 });
 
 test("hung worker execution hits taskTimeoutMs and releases task for retry", async (t) => {

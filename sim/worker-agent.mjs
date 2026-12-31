@@ -19,6 +19,7 @@ import {
   isRetryableNetworkError,
   resolveAuthToken,
   resolveWorkerConcurrencyAndThreads,
+  validateCoordinatorUrl,
 } from "./distributed-protocol.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -217,12 +218,13 @@ function buildDefaultCompatibility(options = {}) {
 }
 
 export async function runWorkerAgent(options = {}) {
-  const coordinatorUrl = String(
+  const allowInsecureHttp = Boolean(
+    options.allowInsecureHttp ?? process.env.WORKER_ALLOW_INSECURE_HTTP === "1",
+  );
+  const coordinatorUrl = validateCoordinatorUrl(
     options.coordinatorUrl ?? process.env.COORDINATOR_URL ?? "",
-  ).trim().replace(/\/+$/, "");
-  if (!coordinatorUrl) {
-    throw new Error("Missing COORDINATOR_URL for distributed pull worker");
-  }
+    { allowInsecureHttp },
+  );
 
   const authToken = resolveAuthToken({
     token: options.authToken,

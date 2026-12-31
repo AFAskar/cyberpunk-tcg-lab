@@ -73,15 +73,51 @@ export function checkWorkerCompatibility(expected, reported) {
   };
 }
 
+export function validateCoordinatorUrl(rawUrl, { allowInsecureHttp = false } = {}) {
+  const trimmed = String(rawUrl || "").trim().replace(/\/+$/, "");
+  if (!trimmed) {
+    throw new Error("Missing COORDINATOR_URL for distributed pull worker");
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error("Invalid COORDINATOR_URL: expected an http:// or https:// URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Unsupported COORDINATOR_URL protocol "${parsed.protocol}" (expected http: or https:)`);
+  }
+  if (parsed.protocol === "http:" && !isLoopbackHost(parsed.hostname) && !allowInsecureHttp) {
+    throw new Error(
+      `Refusing to send bearer token over cleartext HTTP to non-loopback coordinator "${parsed.origin}". Use an https:// TLS endpoint, or set WORKER_ALLOW_INSECURE_HTTP=1 only when traffic is protected by an encrypted private tunnel/mesh.`,
+    );
+  }
+  return trimmed;
+}
+
+function isIpv4Loopback(ip) {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return false;
+  const nums = parts.map((p) => (/^\d{1,3}$/.test(p) ? Number(p) : -1));
+  return nums[0] === 127 && nums.every((n) => n >= 0 && n <= 255);
+}
+
 export function isLoopbackHost(host) {
-  const normalized = String(host || "").trim().toLowerCase();
-  return (
-    normalized === "127.0.0.1" ||
-    normalized === "localhost" ||
-    normalized === "::1" ||
-    normalized === "[::1]" ||
-    normalized === "::ffff:127.0.0.1"
-  );
+  const raw = String(host || "").trim().toLowerCase();
+  const normalized = raw.startsWith("[") && raw.endsWith("]") ? raw.slice(1, -1) : raw;
+  if (normalized === "localhost" || normalized === "::1" || isIpv4Loopback(normalized)) {
+    return true;
+  }
+  if (normalized.startsWith("::ffff:")) {
+    const tail = normalized.slice(7);
+    if (isIpv4Loopback(tail)) return true;
+    const hexMatch = tail.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (hexMatch) {
+      const hi = parseInt(hexMatch[1], 16);
+      return (hi >> 8) === 127;
+    }
+  }
+  return false;
 }
 
 export function resolveAuthToken({ token, tokenFile, env = process.env } = {}) {
@@ -169,6 +205,7 @@ export function detectEffectiveCpuLimit({
     } else {
       let v2Rel = "";
       let v1CpuRel = null;
+      let v1CpuControllers = null;
       if (existsSync(procCgroupPath)) {
         const lines = readFileSync(procCgroupPath, "utf8").split(/\r?\n/);
         for (const line of lines) {
@@ -179,6 +216,7 @@ export function detectEffectiveCpuLimit({
             v2Rel = rel;
           } else if (controllers.split(",").includes("cpu")) {
             v1CpuRel = rel;
+            v1CpuControllers = controllers;
           }
         }
       }
@@ -187,13 +225,19 @@ export function detectEffectiveCpuLimit({
         if (q !== null) minQuotaCpus = Math.min(minQuotaCpus, q);
       }
       if (minQuotaCpus === Infinity) {
-        const v1Root = path.join(cgroupRoot, "cpu");
-        for (const dir of collectAncestorDirs(v1Root, v1CpuRel ?? "")) {
-          const q = parseCgroupV1CpuQuota(
-            path.join(dir, "cpu.cfs_quota_us"),
-            path.join(dir, "cpu.cfs_period_us"),
-          );
-          if (q !== null) minQuotaCpus = Math.min(minQuotaCpus, q);
+        const v1MountNames = new Set(
+          [v1CpuControllers, "cpu", "cpu,cpuacct", "cpuacct,cpu"].filter(Boolean),
+        );
+        for (const mountName of v1MountNames) {
+          const v1Root = path.join(cgroupRoot, mountName);
+          if (!existsSync(v1Root)) continue;
+          for (const dir of collectAncestorDirs(v1Root, v1CpuRel ?? "")) {
+            const q = parseCgroupV1CpuQuota(
+              path.join(dir, "cpu.cfs_quota_us"),
+              path.join(dir, "cpu.cfs_period_us"),
+            );
+            if (q !== null) minQuotaCpus = Math.min(minQuotaCpus, q);
+          }
         }
       }
     }

@@ -47,15 +47,19 @@ Environment variables:
 For multi-node execution across Kubernetes pods and optional standalone ARM64 Linux hosts over a private VPN, run the optimizer in coordinator mode and attach pull workers:
 
 ```bash
-# Coordinator (only the coordinator reads /api/collection and posts /api/results)
+# Coordinator (only the coordinator reads /api/collection and posts /api/results;
+# set DISTRIBUTED_CHECKPOINT_FILE or DATA_DIR to enable durable restart checkpoints)
 TRACKER_URL=http://127.0.0.1:3000 \
 COORDINATOR_HOST=0.0.0.0 \
 COORDINATOR_PORT=3100 \
+DISTRIBUTED_CHECKPOINT_FILE=./tmp-optimizer-checkpoint.json \
 DISTRIBUTED_AUTH_TOKEN="replace-with-shared-secret" \
 npm run optimize:distributed
 
-# Pull worker (Kubernetes pod or standalone ARM64/x86_64 Linux host)
-COORDINATOR_URL=http://127.0.0.1:3100 \
+# Pull worker on a remote host/pod (use an https:// TLS proxy endpoint, or http:// with
+# WORKER_ALLOW_INSECURE_HTTP=1 only over an encrypted private VPN/mesh; local workers on
+# the same host may use http://127.0.0.1:3100)
+COORDINATOR_URL=https://coordinator.example \
 DISTRIBUTED_AUTH_TOKEN="replace-with-shared-secret" \
 WORKER_THREADS=2 \
 npm run worker
