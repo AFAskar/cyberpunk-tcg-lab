@@ -73,6 +73,7 @@ async function runLocalCase(threads) {
       simSettings: SIM_SETTINGS,
       threads,
       force: true,
+      cache: false,
       distributed: false,
       logger: QUIET_LOGGER,
     });
@@ -97,6 +98,7 @@ async function runDistributedCase(workerCount, threadsPerWorker, targetGamesPerT
       opponents: BENCH_OPPONENTS,
       simSettings: SIM_SETTINGS,
       force: true,
+      cache: false,
       logger: QUIET_LOGGER,
       distributed: {
         host: "127.0.0.1",

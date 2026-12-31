@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-export const OPTIMIZER_VERSION = "2";
+export const OPTIMIZER_VERSION = "3";
 
 const DEFAULT_SIM_SETTINGS = Object.freeze({
   bot: "medium",

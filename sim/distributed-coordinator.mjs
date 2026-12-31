@@ -417,13 +417,13 @@ export function createDistributedCoordinator(options = {}) {
 
   function checkStageComplete() {
     if (!activeStage || activeStage.settled) return;
-    if (activeStage.completedMap.size < activeStage.tasks.length) return;
+    if (activeStage.completedMap.size < activeStage.requiredTaskCount) return;
     const stage = activeStage;
     stage.settled = true;
     activeStage = null;
     if (activeRun) activeRun.activeStageId = null;
     stage.cleanup();
-    const aggregated = aggregateTaskResults(stage.decks, stage.tasks, stage.completedMap);
+    const aggregated = stage.assembleResults();
     stage.resolve({
       cancelled: false,
       reason: null,
@@ -440,7 +440,8 @@ export function createDistributedCoordinator(options = {}) {
           totalTasks: activeStage.tasks.length,
           pendingTasks: activeStage.tasks.filter((t) => t.status === "pending").length,
           leasedTasks: activeStage.tasks.filter((t) => t.status === "leased").length,
-          completedTasks: activeStage.completedMap.size,
+          completedTasks: activeStage.completedMap.size + activeStage.cachedTaskCount,
+          cachedTasks: activeStage.cachedTaskCount,
           totalGames: activeStage.totalGames,
           completedGames: activeStage.completedGames,
         }
@@ -744,7 +745,7 @@ export function createDistributedCoordinator(options = {}) {
         }
 
         stage.completedMap.set(task.taskId, validated.results);
-        const isLastTask = stage.completedMap.size === stage.tasks.length;
+        const isLastTask = stage.completedMap.size === stage.requiredTaskCount;
         if (!flushStageCheckpoint(isLastTask)) {
           stage.completedMap.delete(task.taskId);
           return sendJson(res, 500, {
@@ -1027,6 +1028,8 @@ export function createDistributedCoordinator(options = {}) {
     baseSeed,
     bot,
     restoredStage = null,
+    cachedDeckResults = null,
+    duplicateDeckMap = null,
     onProgressCheckpoint = null,
     checkCollectionChanged = null,
   }) {
@@ -1059,23 +1062,53 @@ export function createDistributedCoordinator(options = {}) {
       opponentsHash: hashJsonData(opponents),
     });
 
+    const skippedDeckIndices = new Set();
+    if (cachedDeckResults) {
+      for (const idx of cachedDeckResults.keys()) skippedDeckIndices.add(idx);
+    }
+    if (duplicateDeckMap) {
+      for (const idx of duplicateDeckMap.keys()) skippedDeckIndices.add(idx);
+    }
+
     const completedMap = new Map();
-    const tasks = rawTasks.map((t) => ({
-      ...t,
-      status: "pending",
-      leaseId: null,
-      leasedBy: null,
-      leasedAt: 0,
-      leaseExpiresAt: 0,
-      attempts: 0,
-      failures: 0,
-      expiredLeases: 0,
-      completedByWorkerId: null,
-      completedByLeaseId: null,
-      completedAt: 0,
-    }));
+    const tasks = rawTasks.map((t) => {
+      let allSkipped = skippedDeckIndices.size > 0;
+      if (allSkipped) {
+        for (let k = 0; k < t.deckCount; k++) {
+          if (!skippedDeckIndices.has(t.deckStart + k)) {
+            allSkipped = false;
+            break;
+          }
+        }
+      }
+      return {
+        ...t,
+        status: allSkipped ? "cached" : "pending",
+        leaseId: null,
+        leasedBy: null,
+        leasedAt: 0,
+        leaseExpiresAt: 0,
+        attempts: 0,
+        failures: 0,
+        expiredLeases: 0,
+        completedByWorkerId: null,
+        completedByLeaseId: null,
+        completedAt: 0,
+      };
+    });
     const tasksById = new Map(tasks.map((t) => [t.taskId, t]));
+    const activeTasks = tasks.filter((t) => t.status !== "cached");
+    const cachedTaskCount = tasks.length - activeTasks.length;
+    const requiredTaskCount = activeTasks.length;
     const totalGames = tasks.reduce((sum, t) => sum + t.totalGames, 0);
+    const cachedGames = tasks
+      .filter((t) => t.status === "cached")
+      .reduce((sum, t) => sum + t.totalGames, 0);
+    const activeDeckIndices = new Set();
+    for (const t of activeTasks) {
+      for (let k = 0; k < t.deckCount; k++) activeDeckIndices.add(t.deckStart + k);
+    }
+    const cachedDecks = decks.length - activeDeckIndices.size;
     let restoredGames = 0;
 
     if (
@@ -1087,7 +1120,7 @@ export function createDistributedCoordinator(options = {}) {
     ) {
       for (const [taskId, rawResult] of Object.entries(restoredStage.completedTasks)) {
         const task = tasksById.get(taskId);
-        if (!task) continue;
+        if (!task || task.status === "cached") continue;
         const validated = validateAndSanitizeTaskResult(task, rawResult);
         if (!validated.ok) continue;
         task.status = "completed";
@@ -1096,24 +1129,45 @@ export function createDistributedCoordinator(options = {}) {
       }
       if (completedMap.size > 0) {
         logger.log(
-          `[coordinator] Restored ${completedMap.size}/${tasks.length} completed task(s) for ${stageId} from checkpoint.`,
+          `[coordinator] Restored ${completedMap.size}/${requiredTaskCount} completed task(s) for ${stageId} from checkpoint.`,
         );
       }
     }
+
+    const assembleResults = () => {
+      const aggregated = aggregateTaskResults(decks, activeTasks, completedMap);
+      if (cachedDeckResults) {
+        for (const [deckIdx, rec] of cachedDeckResults.entries()) {
+          aggregated.results[deckIdx] = { ...rec, name: decks[deckIdx].name };
+        }
+      }
+      if (duplicateDeckMap) {
+        for (const [dupIdx, primaryIdx] of duplicateDeckMap.entries()) {
+          aggregated.results[dupIdx] = {
+            ...aggregated.results[primaryIdx],
+            name: decks[dupIdx].name,
+          };
+        }
+      }
+      return aggregated;
+    };
 
     const restoredTaskCount = completedMap.size;
     const stageStartedPerfMs = performance.now();
     let stageRef = null;
     const buildStats = () => {
       const elapsedSeconds = Math.max(0.001, (performance.now() - stageStartedPerfMs) / 1000);
-      const currentCompletedGames = stageRef ? stageRef.completedGames : restoredGames;
-      const newlyCompletedGames = Math.max(0, currentCompletedGames - restoredGames);
+      const currentCompletedGames = stageRef ? stageRef.completedGames : cachedGames + restoredGames;
+      const newlyCompletedGames = Math.max(0, currentCompletedGames - cachedGames - restoredGames);
       return {
         stageId,
         totalTasks: tasks.length,
-        completedTasks: completedMap.size,
+        cachedTasks: cachedTaskCount,
+        cachedDecks,
+        completedTasks: completedMap.size + cachedTaskCount,
         restoredTasks: restoredTaskCount,
         totalGames,
+        cachedGames,
         restoredGames,
         newlyCompletedGames,
         elapsedSeconds: Number(elapsedSeconds.toFixed(3)),
@@ -1121,11 +1175,11 @@ export function createDistributedCoordinator(options = {}) {
       };
     };
 
-    if (completedMap.size === tasks.length) {
+    if (completedMap.size >= requiredTaskCount) {
       return Promise.resolve({
         cancelled: false,
         reason: null,
-        result: aggregateTaskResults(decks, tasks, completedMap),
+        result: assembleResults(),
         stats: buildStats(),
       });
     }
@@ -1152,12 +1206,16 @@ export function createDistributedCoordinator(options = {}) {
         stageSpecHash,
         decks,
         tasks,
+        activeTasks,
+        cachedTaskCount,
+        requiredTaskCount,
         tasksById,
         completedMap,
         totalGames,
-        completedGames: restoredGames,
+        completedGames: cachedGames + restoredGames,
         lastCheckpointAt: Date.now(),
         onProgressCheckpoint,
+        assembleResults,
         settled: false,
         resolve,
         reject,

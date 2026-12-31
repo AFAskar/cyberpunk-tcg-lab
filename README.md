@@ -41,6 +41,10 @@ Environment variables:
 - `SIM_GENERATIONS`: Generations per trio (default `4`)
 - `SIM_GAMES_PER_OPP`: Games per opponent per generation (default `4`)
 - `SIM_FINAL_GAMES_PER_OPP`: Final evaluation games per opponent (default `12`)
+- `SIM_CACHE`: Set `SIM_CACHE=0` (or pass `--no-cache`) to disable exact-input per-deck evaluation caching
+- `SIM_CACHE_PATH`: Optional path for bounded, single-writer disposable deck evaluation cache (defaults to `$DATA_DIR/deck-eval-cache.json` when `DATA_DIR` is set; in distributed mode, only the coordinator reads/writes it)
+
+> **Deck evaluation cache:** Each viable Legend trio seeds its evolutionary RNG deterministically from its own `(legends, pool)` rather than the full collection hash, while keeping per-generation seeds (`10000 + gen * 1000`, non-overlapping for typical game counts where `gamesPerOpp * opponents.length <= 1000`) so elites are re-evaluated on fresh seeds without overfitting. Cross-run reuse requires setting `DATA_DIR` or `SIM_CACHE_PATH` (otherwise caching is in-memory only). Unchanged trios (e.g. after adding off-color cards or a new Legend) reuse cached exact-input evaluations across both local and distributed runs. The cache file is bounded (`25,000` LRU entries), single-writer, and disposable.
 
 ## Distributed Optimization
 
